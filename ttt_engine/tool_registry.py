@@ -247,30 +247,13 @@ def _generate_otp(length: int = 6) -> str:
 # ── Tool Execution Engine ───────────────────────────────
 def _resolve_variables(template: str, variables: Dict[str, str]) -> str:
     """Replace {VariableName} and {{VariableName}} placeholders with actual values."""
-    aliases = {
-        "mobilenumber": ["mobile_number", "phonenumber", "phone_number", "mobile", "phone", "customer_id"],
-        "mobile_number": ["mobilenumber", "phonenumber", "phone_number", "mobile", "phone", "customer_id"],
-        "phone_number": ["mobilenumber", "mobile_number", "phonenumber", "mobile", "phone", "customer_id"],
-        "customer_id": ["mobilenumber", "mobile_number", "phonenumber", "phone_number", "mobile", "phone"],
-    }
     def replacer(match):
         var_name = match.group(1)
         is_opt = match.group(2)
-        if var_name in variables and variables[var_name] is not None:
+        if var_name in variables:
             return str(variables[var_name])
-        # Case-insensitive
-        var_lower = var_name.lower()
-        for k, v in variables.items():
-            if k.lower() == var_lower and v is not None:
-                return str(v)
-        # Check aliases
-        if var_lower in aliases:
-            for alt in aliases[var_lower]:
-                for k, v in variables.items():
-                    if k.lower() == alt.lower() and v is not None:
-                        return str(v)
         if is_opt:
-            return ""  # Optional variable missing
+            return "" # Optional variable missing
         return match.group(0)
 
     # Double-brace (Retell-style {{Var}}) first, then single-brace {Var}
@@ -329,42 +312,14 @@ def resolve_request_body(body: Any, variables: Dict[str, str]) -> Any:
     return body
 
 
-def extract_nested_value(data: Any, path: str) -> Any:
-    """Extract value from dictionary/list using dot notation path, e.g. details.session_id or results[0].text"""
-    if not path or data is None:
-        return None
-    parts = path.split(".")
-    curr = data
-    for part in parts:
-        if isinstance(curr, dict):
-            curr = curr.get(part)
-        elif isinstance(curr, list):
-            try:
-                curr = curr[int(part)]
-            except (ValueError, IndexError):
-                return None
-        else:
-            return None
-        if curr is None:
-            return None
-    return curr
-
-
 def extract_response_vars(template: Any, actual_response: Any, new_vars: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Recursively extract values from actual_response based on {Variable} placeholders in template or direct dot-notation paths."""
+    """Recursively extract values from actual_response based on the {Variable} placeholders in template."""
     if new_vars is None:
         new_vars = {}
         
     if isinstance(template, dict) and isinstance(actual_response, dict):
         for k, v in template.items():
-            if "." in k:
-                # Direct dot-notation key in template, e.g. {"data.balance": "{Balance}"}
-                val = extract_nested_value(actual_response, k)
-                if val is not None:
-                    matches = re.findall(r"\{(\w+)\}", str(v))
-                    var_name = matches[0] if matches else str(v)
-                    new_vars[var_name] = val
-            elif k in actual_response:
+            if k in actual_response:
                 extract_response_vars(v, actual_response[k], new_vars)
     elif isinstance(template, list) and isinstance(actual_response, list):
         for t, a in zip(template, actual_response):
@@ -456,6 +411,26 @@ async def execute_tool(tool_id: str, variables: Dict[str, str]) -> Dict[str, str
 
     method = tool.get("method", "GET").upper()
     endpoint = _resolve_variables(tool["endpoint"], variables)
+
+    # ── Image: load from disk path, inject blob only for this call ───────────
+    # The session stores InputImagePath (a temp file path), never the raw blob.
+    # Here — and only here, right before resolve_request_body() — we read the
+    # file and inject InputImage/InputFile into a *local copy* of variables so
+    # the blob is never stored back in the session or passed to the LLM.
+    if _uses_input_image(tool):
+        img_path = variables.get("InputImagePath")
+        if img_path and os.path.exists(img_path):
+            with open(img_path, "rb") as _f:
+                _blob = base64.b64encode(_f.read()).decode("utf-8")
+            variables = {**variables, "InputImage": _blob, "InputFile": _blob}
+            del _blob  # freed as soon as resolve_request_body() finishes below
+            logger.info(f"[ToolExec] Loaded image from disk for tool {tool_id}: {img_path}")
+        elif not variables.get("InputImage") and not variables.get("InputFile"):
+            logger.warning(
+                f"[ToolExec] Tool {tool_id} needs InputImage but neither "
+                "InputImagePath nor InputImage/InputFile is set — skipping blob injection"
+            )
+
     processed_body = resolve_request_body(tool.get("request_body", {}), variables)
     headers = {k: _resolve_variables(v, variables) for k, v in tool.get("headers", {}).items()}
 
@@ -475,19 +450,23 @@ async def execute_tool(tool_id: str, variables: Dict[str, str]) -> Dict[str, str
             return re.findall(r"\{\{?(\w+)\}?\}", value)
         return []
 
-    unresolved_endpoint = re.findall(r"\{\{?(\w+)\}?\}", endpoint)
-    if unresolved_endpoint:
-        logger.warning(
-            f"[ToolExec] Skipped {tool.get('name', tool_id)}: unresolved endpoint variable(s) "
-            f"{unresolved_endpoint} — required data not yet available in session, aborting HTTP call"
-        )
-        return {}
+    # _unresolved = _unresolved_placeholders(endpoint) + _unresolved_placeholders(processed_body)
+    # if _unresolved:
+    #     logger.warning(
+    #         f"[ToolExec] Skipped {tool['name']} ({tool_id}): unresolved variable(s) "
+    #         f"{_unresolved} — required data not yet available, not calling the API"
+    #     )
+    #     return {}
 
     # Track whether this tool consumed {InputImage} so callers can explicitly
     # clear it from the session after the call — we do NOT mutate the input
     # dict here (that was a hidden side-effect; cleanup now lives in the
     # orchestrator call sites via the _clear_input_image sentinel).
-    _consumed_image = ("InputImage" in variables or "InputFile" in variables) and _uses_input_image(tool)
+    # InputImagePath is the new primary signal (blob stored on disk); fall back
+    # to checking InputImage/InputFile for any path that still injects the blob directly.
+    _consumed_image = (
+        variables.get("InputImagePath") or variables.get("InputImage") or variables.get("InputFile")
+    ) and _uses_input_image(tool)
 
     # Determine URL — external (https://) or local (/api/...)
     if endpoint.startswith("http://") or endpoint.startswith("https://"):
@@ -497,12 +476,18 @@ async def execute_tool(tool_id: str, variables: Dict[str, str]) -> Dict[str, str
         url = f"{base_url}{endpoint}"
 
     # Detect content type — must happen before we mutate headers below.
-    # Only use multipart/form-data (which decodes base64 into raw file bytes)
-    # when the tool explicitly declares Content-Type: multipart/form-data (and
-    # is not in BASE64_JSON_FILE_TOOL_IDS). Otherwise, tools consuming
-    # {InputImage}/{InputFile} keep the base64 string in the JSON body.
+    # Tools that consume {InputImage}/{InputFile} are auto-treated as
+    # multipart regardless of the tool's registered Content-Type: the chat
+    # API only ever hands us base64 in a JSON-shaped session variable, but
+    # the receiving API (e.g. a BSA/OCR endpoint declaring `file: UploadFile`)
+    # needs a genuine multipart file part, not a base64 string inside JSON.
+    # Requiring the user to remember to set Content-Type: multipart/form-data
+    # by hand is exactly the class of misconfiguration that silently degrades
+    # to the JSON path and produces "Expected UploadFile, received <class 'str'>".
     _ct = (headers.get("Content-Type") or headers.get("content-type") or "").lower()
-    _is_multipart = "multipart/form-data" in _ct and tool_id not in BASE64_JSON_FILE_TOOL_IDS
+    _is_multipart = tool_id not in BASE64_JSON_FILE_TOOL_IDS and (
+        "multipart/form-data" in _ct or _uses_input_image(tool)
+    )
 
     # For JSON POST/PUT: ensure Content-Type is set if caller omitted it
     if method in ("POST", "PUT") and not _is_multipart:
@@ -579,17 +564,9 @@ async def execute_tool(tool_id: str, variables: Dict[str, str]) -> Dict[str, str
 
         logger.info(f"[ToolExec] API response: {str(response_data)[:500]}")
 
-        # Map response fields to variables using response_body template or response_variable_extraction
+        # Map response fields to variables using the response_body template
         new_variables = {}
         extract_response_vars(tool.get("response_body", {}), response_data, new_variables)
-
-        # Also support response_variable_extraction / response_mappings if provided
-        resp_mappings = tool.get("response_variable_extraction") or tool.get("response_mappings")
-        if resp_mappings and isinstance(resp_mappings, dict):
-            for path, var_name in resp_mappings.items():
-                val = extract_nested_value(response_data, path)
-                if val is not None:
-                    new_variables[str(var_name)] = str(val)
         
         # Ensure all extracted values are strings (session vars convention)
         new_variables = {k: str(v) if not isinstance(v, str) else v for k, v in new_variables.items()}
@@ -979,7 +956,7 @@ async def execute_tool_endpoint(tool_id: str, req: ToolExecuteRequest):
 
 # ── Image Upload Endpoint ────────────────────────────────────────────────────
 
-image_router = APIRouter(prefix="/image", tags=["Image Upload"])
+image_router = APIRouter(prefix="/api/image", tags=["Image Upload"])
 
 
 @image_router.post("/upload")

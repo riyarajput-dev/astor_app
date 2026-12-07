@@ -26,10 +26,10 @@ class Config:
     # LLM Model
     MODEL_PATH: str = os.getenv(
         "MODEL_PATH",
-        r"E:\DS_Team_Share\hugging-face-model\Qwen2.5-14B-Instruct\models--Qwen--Qwen2.5-14B-Instruct\snapshots\cf98f3b3bbb457ad9e2bb7baf9a0125b6b88caa8",
+        r"E:\DS_Team_Share\hugging-face-model\models--Qwen--Qwen2.5-7B-Instruct-1M\snapshots\e28526f7bb80e2a9c8af03b831a9af3812f18fba",
     )
     MAX_NEW_TOKENS: int = int(os.getenv("MAX_NEW_TOKENS", "50"))
-    TEMPERATURE: float = float(os.getenv("TEMPERATURE", "0.9"))
+    TEMPERATURE: float = float(os.getenv("TEMPERATURE", "0.7"))
     TOP_P: float = float(os.getenv("TOP_P", "0.9"))
     TOP_K: int = int(os.getenv("TOP_K", "40"))
 
@@ -76,13 +76,21 @@ class Config:
     # Set to -1 to keep records forever (no auto-deletion).
     ERROR_LOG_RETENTION_DAYS: int = int(os.getenv("ERROR_LOG_RETENTION_DAYS", "90"))
 
-    # RAG Configuration
-    RAG_API_URL: str = os.getenv("RAG_API_URL", "http://localhost:8000")
-    RAG_REQUEST_TIMEOUT_SEC: float = float(os.getenv("RAG_REQUEST_TIMEOUT_SEC", "5.0"))
-    RAG_SCORE_THRESHOLD: float = float(os.getenv("RAG_SCORE_THRESHOLD", "0.6"))
-
     # Data directory (fallback for CBS CSV data)
     DATA_DIR: str = os.path.join(os.path.dirname(__file__), "data")
+
+    # Image temp directory — base64 images are decoded and written here for
+    # tool calls; only the file path is stored in the session (never the blob).
+    # Cleaned up automatically after each OCR tool call completes.
+    IMAGE_TEMP_DIR: str = os.getenv(
+        "IMAGE_TEMP_DIR",
+        os.path.join(os.path.dirname(__file__), "image_tmp"),
+    )
+
+    # RAG / Knowledge Base
+    RAG_API_URL: str = os.getenv("RAG_API_URL", "http://localhost:8200")
+    RAG_SCORE_THRESHOLD: float = float(os.getenv("RAG_SCORE_THRESHOLD", "0.6"))
+    RAG_REQUEST_TIMEOUT_SEC: int = int(os.getenv("RAG_REQUEST_TIMEOUT_SEC", "30"))
 
 
 cfg = Config()

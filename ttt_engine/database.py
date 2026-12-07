@@ -226,17 +226,11 @@ def init_db() -> bool:
             pass
         return False
 
-        # Ensure validation_spec exists on nodes table
+    # Ensure validation_spec exists on nodes table
     try:
         execute_write("ALTER TABLE nodes ADD COLUMN IF NOT EXISTS validation_spec JSONB DEFAULT '{}'::jsonb;")
     except Exception as e:
         logger.warning(f"[DB] Could not ensure validation_spec column in nodes table: {e}")
-
-    # Ensure fallback_message exists on agents table
-    try:
-        execute_write("ALTER TABLE agents ADD COLUMN IF NOT EXISTS fallback_message TEXT;")
-    except Exception as e:
-        logger.warning(f"[DB] Could not ensure fallback_message column in agents table: {e}")
 
     # Create error_logs table now that the DB is confirmed reachable
     try:

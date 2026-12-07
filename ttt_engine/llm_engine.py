@@ -37,6 +37,16 @@ from transformers import (
 from config import cfg
 from error_logger import log_error
 from logger import get_logger
+from kv_cache_manager import (
+    SystemPromptCacheManager,
+    build_combined_attention_mask,
+    clone_cache,
+    detect_cache_features,
+    detect_model_architecture,
+)
+
+# Backward-compatibility alias
+SystemPromptCache = SystemPromptCacheManager
 
 logger = get_logger(__name__)
 
@@ -59,89 +69,6 @@ class _TTFTTimer(LogitsProcessor):
         return scores
 
 
-# ── System Prompt KV Cache ────────────────────────────────────────────────────
-
-class SystemPromptCache:
-    """
-    Bounded LRU cache that stores prefill-phase KV states for static system
-    prompts. Keyed by a 16-char SHA-256 hex digest of the prompt text.
-
-    Why this helps:
-      Every call to model.generate() must process all input tokens through
-      every transformer layer (prefill). When the system prompt is the same
-      across turns (same agent, same node type), we pay the prefill cost for
-      those tokens over and over. By caching the resulting past_key_values
-      tensor tuple after a single forward() pass, subsequent generate() calls
-      start with the KV state already populated and only process the shorter
-      user+history suffix — cutting prefill time proportionally.
-
-    Thread safety:
-      Protected by a dedicated Lock; GPU tensors are kept on-device and NOT
-      copied (avoid memory doubling). Callers must NOT mutate the returned
-      past_key_values in place — generate() consumes but does not modify them.
-    """
-
-    def __init__(self, max_entries: int = 4):
-        self.max_entries = max_entries
-        self._cache: OrderedDict[str, Tuple] = OrderedDict()
-        self._lock = threading.Lock()
-        self._hits = 0
-        self._misses = 0
-
-    @staticmethod
-    def _hash(text: str) -> str:
-        """16-char hex digest of the system prompt string."""
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-    def get(self, prompt_text: str) -> Optional[Tuple]:
-        """Return cached past_key_values or None on miss. Bumps LRU order on hit."""
-        key = self._hash(prompt_text)
-        with self._lock:
-            if key in self._cache:
-                self._cache.move_to_end(key)  # mark as recently used
-                self._hits += 1
-                return self._cache[key]
-            self._misses += 1
-            return None
-
-    def put(self, prompt_text: str, past_key_values: Tuple) -> None:
-        """Store past_key_values; evicts LRU entry when at capacity."""
-        key = self._hash(prompt_text)
-        with self._lock:
-            if key in self._cache:
-                self._cache.move_to_end(key)
-            else:
-                if len(self._cache) >= self.max_entries:
-                    evicted_key, _ = self._cache.popitem(last=False)  # pop LRU
-                    logger.info(f"[KVCache] Evicted LRU entry key={evicted_key}")
-            self._cache[key] = past_key_values
-
-    def invalidate(self, prompt_text: str) -> None:
-        """Remove a specific entry (e.g. after agent config update)."""
-        key = self._hash(prompt_text)
-        with self._lock:
-            self._cache.pop(key, None)
-
-    def clear(self) -> None:
-        """Flush the entire cache and free GPU memory."""
-        with self._lock:
-            self._cache.clear()
-            self._hits = 0
-            self._misses = 0
-
-    @property
-    def stats(self) -> Dict[str, Any]:
-        with self._lock:
-            total = self._hits + self._misses
-            return {
-                "size": len(self._cache),
-                "max_entries": self.max_entries,
-                "hits": self._hits,
-                "misses": self._misses,
-                "hit_rate": round(self._hits / total, 3) if total else 0.0,
-            }
-
-
 # ── Local LLM ────────────────────────────────────────────────────────────────
 
 class LLMEngine:
@@ -153,13 +80,13 @@ class LLMEngine:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self._loaded = False
         self._lock = threading.Lock()
-        # Serializes actual model.generate()/model() calls. generate_response()
-        # and friends are dispatched onto worker threads via asyncio.to_thread so
-        # the event loop stays free for concurrent async tool I/O; this lock keeps
-        # those worker threads from calling into the same GPU model at once.
+        # Serializes actual model.generate()/model() calls.
         self._generate_lock = threading.Lock()
-        # Prefill-phase KV cache — only materialised on CUDA
-        self._kv_cache: Optional[SystemPromptCache] = None
+        # Prefill-phase KV / Recurrent cache manager
+        self._kv_cache: Optional[SystemPromptCacheManager] = None
+        self.model_id: str = cfg.MODEL_PATH
+        self.is_hybrid_model: bool = False
+        self.cache_type: str = "standard"
 
     def load(self):
         """Load model and tokenizer."""
@@ -170,17 +97,24 @@ class LLMEngine:
             if self._loaded:
                 return
 
-            logger.info(f"[LLM] Loading from: {cfg.MODEL_PATH}")
+            self.model_id = cfg.MODEL_PATH
+            logger.info(f"[LLM] Loading from: {self.model_id}")
             logger.info(f"[LLM] Device: {self.device}")
 
             self.tokenizer = AutoTokenizer.from_pretrained(
                 cfg.MODEL_PATH, trust_remote_code=True
             )
 
+            model_config = AutoConfig.from_pretrained(
+                cfg.MODEL_PATH, trust_remote_code=True
+            )
+
+            # Detect whether model has standard attention or hybrid (recurrent/DeltaNet/SSM)
+            self.is_hybrid_model, arch_desc = detect_model_architecture(model_config)
+            self.cache_type = "hybrid" if self.is_hybrid_model else "standard"
+            logger.info(f"[LLM] Architecture detected: {arch_desc} (cache_type={self.cache_type})")
+
             if self.device == "cuda":
-                model_config = AutoConfig.from_pretrained(
-                    cfg.MODEL_PATH, trust_remote_code=True
-                )
                 model_kwargs = {
                     "config": model_config,
                     "device_map": "auto",
@@ -188,32 +122,16 @@ class LLMEngine:
                 }
                 if getattr(model_config, "quantization_config", None):
                     logger.info("[LLM] Using the model's native quantization config")
-                    self.model = AutoModelForCausalLM.from_pretrained(
-                        cfg.MODEL_PATH, **model_kwargs
-                    )
                 else:
-                    try:
-                        model_kwargs["quantization_config"] = BitsAndBytesConfig(
-                            load_in_4bit=True,
-                            bnb_4bit_quant_type="nf4",
-                            bnb_4bit_compute_dtype=torch.float16,
-                            bnb_4bit_use_double_quant=True,
-                        )
-                        self.model = AutoModelForCausalLM.from_pretrained(
-                            cfg.MODEL_PATH, **model_kwargs
-                        )
-                        logger.info("[LLM] Model loaded with 4-bit quantization (GPU)")
-                    except Exception as quant_err:
-                        logger.warning(
-                            f"[LLM] 4-bit quantization unavailable ({quant_err}), loading in float16 on GPU"
-                        )
-                        self.model = AutoModelForCausalLM.from_pretrained(
-                            cfg.MODEL_PATH,
-                            torch_dtype=torch.float16,
-                            device_map="auto",
-                            trust_remote_code=True,
-                        )
-                        logger.info("[LLM] Model loaded in float16 directly on GPU")
+                    model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_compute_dtype=torch.float16,
+                        bnb_4bit_use_double_quant=True,
+                    )
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    cfg.MODEL_PATH, **model_kwargs
+                )
             else:
                 self.model = AutoModelForCausalLM.from_pretrained(
                     cfg.MODEL_PATH,
@@ -225,67 +143,24 @@ class LLMEngine:
             self.model.eval()
             self._loaded = True
 
-            # Initialise the system-prompt KV cache (CUDA only, if enabled)
+            # Initialise the system-prompt KV cache manager (CUDA only, if enabled)
             if self.device == "cuda" and cfg.KV_CACHE_ENABLED:
-                self._kv_cache = SystemPromptCache(
-                    max_entries=cfg.KV_CACHE_MAX_ENTRIES
+                self._kv_cache = SystemPromptCacheManager(
+                    max_entries=cfg.KV_CACHE_MAX_ENTRIES,
+                    # max_bytes=2 * 1024**3,  # 2 GB cache budget
+                    verify_clones=True
                 )
                 logger.info(
-                    f"[KVCache] System-prompt KV cache enabled | "
-                    f"max_entries={cfg.KV_CACHE_MAX_ENTRIES}"
+                    f"[KVCache] System-prompt cache manager enabled | "
+                    f"type={self.cache_type} | max_entries={cfg.KV_CACHE_MAX_ENTRIES}"
                 )
             else:
                 reason = "CPU device" if self.device != "cuda" else "disabled via config"
-                logger.info(f"[KVCache] System-prompt KV cache NOT active ({reason})")
+                logger.info(f"[KVCache] System-prompt cache manager NOT active ({reason})")
 
             logger.info("[LLM] Model ready")
 
-    def unload(self):
-        """Unload model and tokenizer, clear KV cache, and free GPU/CPU memory."""
-        with self._lock, self._generate_lock:
-            if self._kv_cache is not None:
-                try:
-                    self._kv_cache.clear()
-                except Exception as e:
-                    logger.warning(f"[LLM] Error clearing KV cache: {e}")
-                self._kv_cache = None
-
-            if self.model is not None:
-                try:
-                    del self.model
-                except Exception as e:
-                    logger.warning(f"[LLM] Error deleting model: {e}")
-                self.model = None
-
-            if self.tokenizer is not None:
-                try:
-                    del self.tokenizer
-                except Exception as e:
-                    logger.warning(f"[LLM] Error deleting tokenizer: {e}")
-                self.tokenizer = None
-
-            self._loaded = False
-
-            import gc
-            gc.collect()
-
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.empty_cache()
-                    torch.cuda.ipc_collect()
-                except Exception:
-                    pass
-
-            logger.info("[LLM] Model unloaded and memory cleared.")
-
-    def load_model(self, model_path: str):
-        """Load a specific model by path, unloading any previously loaded model first."""
-        cfg.MODEL_PATH = model_path
-        if self._loaded:
-            self.unload()
-        self.load()
-
-    def _generate(self, messages: List[Dict[str, str]], max_tokens: int = None, greedy: bool = False, temperature: float = None) -> str:
+    def _generate(self, messages: List[Dict[str, str]], max_tokens: int = None, greedy: bool = False) -> str:
         """Core generation from messages (used by all utility methods).
 
         greedy=True → deterministic decoding (no sampling). Used for routing /
@@ -307,8 +182,6 @@ class LLMEngine:
             max_length=10000,
         ).to(self.device)
 
-        eff_temp = temperature if temperature is not None else cfg.TEMPERATURE
-
         ttft_timer = _TTFTTimer()
         with self._generate_lock, torch.no_grad():
             if greedy:
@@ -327,7 +200,7 @@ class LLMEngine:
                 outputs = self.model.generate(
                     **inputs,
                     max_new_tokens=max_tokens or cfg.MAX_NEW_TOKENS,
-                    temperature=eff_temp,
+                    temperature=cfg.TEMPERATURE,
                     top_p=cfg.TOP_P,
                     top_k=cfg.TOP_K,
                     do_sample=True,
@@ -344,7 +217,7 @@ class LLMEngine:
         response = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
         return response.strip()
     
-    def _generate_stream(self, messages: List[Dict[str, str]], max_tokens: int = None, temperature: float = None):
+    def _generate_stream(self, messages: List[Dict[str, str]], max_tokens: int = None):
         """
         Streaming version of _generate(). Yields decoded text chunks token by
         token as the model produces them.
@@ -370,21 +243,22 @@ class LLMEngine:
             self.tokenizer, skip_prompt=True, skip_special_tokens=True
         )
 
-        eff_temp = temperature if temperature is not None else cfg.TEMPERATURE
-
         gen_kwargs = dict(
             **inputs,
             max_new_tokens=max_tokens or cfg.MAX_NEW_TOKENS,
-            temperature=eff_temp,
+            temperature=cfg.TEMPERATURE,
             top_p=cfg.TOP_P,
             top_k=cfg.TOP_K,
             do_sample=True,
             repetition_penalty=1.1,
             use_cache=True,
-            cache_implementation='offloaded',
             pad_token_id=self.tokenizer.eos_token_id,
             streamer=streamer,
         )
+        # Offloaded cache is only supported for conventional attention models;
+        # hybrid models with recurrent states must remain on-device.
+        if not self.is_hybrid_model:
+            gen_kwargs["cache_implementation"] = "offloaded"
 
         # model.generate() blocks until done — run it in a thread so we can
         # iterate the streamer concurrently on the calling thread. Acquire
@@ -409,53 +283,20 @@ class LLMEngine:
 
     def _get_or_create_system_kv_cache(
         self, system_prompt_text: str
-    ) -> Optional[Tuple]:
+    ) -> Optional[Tuple[Any, int, torch.Tensor, torch.Tensor]]:
         """
-        Return cached past_key_values for `system_prompt_text`, computing and
-        storing them on a cache miss.
+        Return cached (cloned_past_key_values, prefix_len, prefix_mask,
+        token_ids) for `system_prompt_text`, computing and storing them on a
+        cache miss.
 
-        Strategy
-        --------
-        On a MISS we:
-          1. Tokenize a messages list that contains ONLY the system message,
-             rendered through apply_chat_template (without the generation prompt)
-             so the token sequence exactly matches what would precede the first
-             user turn in a real call.
-          2. Run a single model.forward() in no-grad mode to obtain
-             past_key_values.  No tokens are generated — this is a pure prefill.
-          3. Store the KV states in the LRU cache.
-
-        On a HIT a deep copy of the stored tensors is returned (still on GPU).
-        A copy is mandatory: model.generate() extends past_key_values in place
-        (it's a mutable Cache object), so handing out the stored reference
-        would let generation silently bake each turn's tokens into the cached
-        "system-prompt-only" entry. Left unfixed, every later turn (and every
-        other session sharing the same resolved system prompt) reuses that
-        corrupted, ever-growing cache and produces garbled output.
-
-        Returns None if the KV cache is not active (CPU, disabled, or error).
+        Delegates cache storage, model_id validation, and deep isolation cloning
+        to SystemPromptCacheManager in kv_cache_manager.py.
         """
         if self._kv_cache is None:
             return None
 
-        # ── Cache hit ────────────────────────────────────────────────────────
-        cached = self._kv_cache.get(system_prompt_text)
-        if cached is not None:
-            stats = self._kv_cache.stats
-            logger.info(
-                f"[KVCache] HIT | size={stats['size']} "
-                f"hit_rate={stats['hit_rate']:.1%}"
-            )
-            return copy.deepcopy(cached)
-
-        # ── Cache miss — run prefill forward pass ────────────────────────────
-        logger.info("[KVCache] MISS — running prefill forward pass for system prompt")
         try:
-            # Build the system-only message list and render to text.
-            # We do NOT add the generation prompt here; the system prompt sits
-            # at position 0 and we want its KV states exactly as they would
-            # appear at the beginning of any real conversation.
-            sys_messages = [{"role": "system", "content": system_prompt_text}]
+            sys_messages = [{"role": "system", "content": system_prompt_text}, {"role": "user", "content": " "}]
             sys_text = self.tokenizer.apply_chat_template(
                 sys_messages,
                 tokenize=False,
@@ -469,6 +310,26 @@ class LLMEngine:
                 truncation=True,
                 max_length=8192,
             ).to(self.device)
+            system_input_ids = sys_inputs["input_ids"]
+            prefix_mask = sys_inputs["attention_mask"]
+
+            # ── Cache hit ────────────────────────────────────────────────────
+            cached_entry = self._kv_cache.get(
+                token_ids=system_input_ids,
+                model_id=self.model_id,
+            )
+            if cached_entry is not None:
+                cloned_past_kv, prefix_len, _ = cached_entry
+                return cloned_past_kv, prefix_len, prefix_mask, system_input_ids
+
+            # ── Cache miss — run prefill forward pass ────────────────────────
+            logger.info(
+                f"[KVCache] MISS — running prefill forward pass for system prompt "
+                f"(arch={self.cache_type}, model={self.model_id})"
+            )
+
+            prefix_len = system_input_ids.shape[-1]
+            t0 = _time.perf_counter()
 
             with self._generate_lock, torch.no_grad():
                 fwd_out = self.model(
@@ -477,20 +338,27 @@ class LLMEngine:
                     return_dict=True,
                 )
 
+            prefill_ms = (_time.perf_counter() - t0) * 1000
             past_kv = fwd_out.past_key_values
-            self._kv_cache.put(system_prompt_text, past_kv)
 
-            stats = self._kv_cache.stats
-            sys_token_len = sys_inputs["input_ids"].shape[-1]
-            logger.info(
-                f"[KVCache] Stored new entry | "
-                f"sys_tokens={sys_token_len} "
-                f"cache_size={stats['size']}/{stats['max_entries']} "
-                f"hit_rate={stats['hit_rate']:.1%}"
+            # Dynamically introspect the returned cache object to confirm features
+            self.is_hybrid_model, self.cache_type = detect_cache_features(past_kv)
+
+            # Store pristine cache in manager (manager retains original, caller gets clone)
+            self._kv_cache.put(
+                token_ids=system_input_ids,
+                cache=past_kv,
+                prefix_len=prefix_len,
+                model_id=self.model_id,
+                cache_type=self.cache_type,
             )
-            # Return a deep copy — the stored entry must stay pristine (see the
-            # HIT branch above); the copy is what the caller's generate() mutates.
-            return copy.deepcopy(past_kv)
+            logger.info(
+                f"[KVCache] Prefill complete | tokens={prefix_len} | "
+                f"time={prefill_ms:.1f}ms | type={self.cache_type}"
+            )
+
+            # Return a freshly cloned copy for this request
+            return clone_cache(past_kv), prefix_len, prefix_mask, system_input_ids
 
         except Exception as exc:
             # Cache failure must never break generation — fall back gracefully.
@@ -502,36 +370,31 @@ class LLMEngine:
         system_prompt_text: str,
         remaining_messages: List[Dict[str, str]],
         max_tokens: int,
-        temperature: float = None,
     ) -> str:
         """
         Generate a response using cached system-prompt KV states.
 
-        1. Retrieve (or create) past_key_values for `system_prompt_text`.
+        1. Retrieve (or create) (past_key_values, prefix_len) for `system_prompt_text`.
         2. Tokenize `remaining_messages` (history + user turn, NO system prompt).
-        3. Call model.generate() with past_key_values= pre-filled from step 1
-           and attention_mask covering the full sequence (prefix + new tokens).
-        4. Decode and return only the newly generated tokens.
+        3. Call model.generate() with past_key_values pre-filled from step 1
+           and full attention_mask covering prefix + suffix tokens.
+        4. Let modern Transformers generate() manage cache positions internally.
+        5. Decode and return only the newly generated tokens.
 
         Falls back to `_generate()` on any failure so the call always succeeds.
-
-        NOTE: past_key_values (DynamicCache) must NOT be passed to two separate
-        generate() calls — it is mutable and gets extended in-place. TTFT is
-        measured via a LogitsProcessor hook on the single real generate() call.
         """
-        eff_temp = temperature if temperature is not None else cfg.TEMPERATURE
-        past_kv = self._get_or_create_system_kv_cache(system_prompt_text)
-        if past_kv is None:
+        cache_res = self._get_or_create_system_kv_cache(system_prompt_text)
+        if cache_res is None:
             # Cache not available — fall back to standard generation
             full_messages = [
                 {"role": "system", "content": system_prompt_text}
             ] + remaining_messages
-            return self._generate(full_messages, max_tokens, temperature=eff_temp)
+            return self._generate(full_messages, max_tokens)
+
+        past_kv, prefix_len, prefix_mask, system_input_ids = cache_res
 
         try:
             # Render only the non-system portion: history + current user turn.
-            # We include the generation prompt here so the model knows to start
-            # producing an assistant reply.
             suffix_text = self.tokenizer.apply_chat_template(
                 remaining_messages,
                 tokenize=False,
@@ -546,18 +409,11 @@ class LLMEngine:
                 max_length=4096,
             ).to(self.device)
 
-            # The model needs an attention_mask that covers the cached prefix
-            # tokens too, otherwise it will ignore them during generation.
-            if hasattr(past_kv, "get_seq_length"):
-                prefix_len = past_kv.get_seq_length()  # transformers Cache API
-            else:
-                prefix_len = past_kv[0][0].shape[-2]  # legacy tuple format
-            suffix_len = suffix_inputs["input_ids"].shape[-1]
-            full_attention_mask = torch.ones(
-                1, prefix_len + suffix_len,
-                dtype=torch.long,
-                device=self.device,
+            full_attention_mask = build_combined_attention_mask(
+                prefix_mask=prefix_mask,
+                suffix_mask=suffix_inputs["attention_mask"],
             )
+            suffix_len = suffix_inputs["input_ids"].shape[-1]
 
             ttft_timer = _TTFTTimer()
             with self._generate_lock, torch.no_grad():
@@ -566,7 +422,7 @@ class LLMEngine:
                     attention_mask=full_attention_mask,
                     past_key_values=past_kv,
                     max_new_tokens=max_tokens,
-                    temperature=eff_temp,
+                    temperature=cfg.TEMPERATURE,
                     top_p=cfg.TOP_P,
                     top_k=cfg.TOP_K,
                     do_sample=True,
@@ -576,7 +432,7 @@ class LLMEngine:
                     logits_processor=LogitsProcessorList([ttft_timer]),
                 )
             if ttft_timer.ttft_ms is not None:
-                logger.info(f"[LLM] TTFT={ttft_timer.ttft_ms:.0f}ms (kv-cache path)")
+                logger.info(f"[LLM] TTFT={ttft_timer.ttft_ms:.0f}ms (kv-cache path | {self.cache_type})")
 
             # outputs contains [suffix_input_ids | generated_ids]; strip prefix
             generated_ids = outputs[0][suffix_len:]
@@ -590,32 +446,35 @@ class LLMEngine:
             )
             # Invalidate potentially corrupt cache entry and retry
             if self._kv_cache:
-                self._kv_cache.invalidate(system_prompt_text)
+                self._kv_cache.invalidate(
+                    token_ids=system_input_ids,
+                    model_id=self.model_id,
+                )
             full_messages = [
                 {"role": "system", "content": system_prompt_text}
             ] + remaining_messages
-            return self._generate(full_messages, max_tokens, temperature=eff_temp)
-        
+            return self._generate(full_messages, max_tokens)
+
     def _generate_with_kv_cache_stream(
         self,
         system_prompt_text: str,
         remaining_messages: List[Dict[str, str]],
         max_tokens: int,
-        temperature: float = None,
     ):
         """
         Streaming counterpart of _generate_with_kv_cache().
         Yields decoded text chunks token by token.
         Falls back to _generate_stream() if the KV cache is unavailable.
         """
-        eff_temp = temperature if temperature is not None else cfg.TEMPERATURE
-        past_kv = self._get_or_create_system_kv_cache(system_prompt_text)
-        if past_kv is None:
+        cache_res = self._get_or_create_system_kv_cache(system_prompt_text)
+        if cache_res is None:
             full_messages = [
                 {"role": "system", "content": system_prompt_text}
             ] + remaining_messages
-            yield from self._generate_stream(full_messages, max_tokens, temperature=eff_temp)
+            yield from self._generate_stream(full_messages, max_tokens)
             return
+
+        past_kv, prefix_len, prefix_mask, system_input_ids = cache_res
 
         try:
             suffix_text = self.tokenizer.apply_chat_template(
@@ -632,17 +491,11 @@ class LLMEngine:
                 max_length=4096,
             ).to(self.device)
 
-            if hasattr(past_kv, "get_seq_length"):
-                prefix_len = past_kv.get_seq_length()
-            else:
-                prefix_len = past_kv[0][0].shape[-2]
-            suffix_len = suffix_inputs["input_ids"].shape[-1]
-            full_attention_mask = torch.ones(
-                1, prefix_len + suffix_len,
-                dtype=torch.long,
-                device=self.device,
+            full_attention_mask = build_combined_attention_mask(
+                prefix_mask=prefix_mask,
+                suffix_mask=suffix_inputs["attention_mask"],
             )
-
+            suffix_len = suffix_inputs["input_ids"].shape[-1]
 
             streamer = TextIteratorStreamer(
                 self.tokenizer, skip_prompt=True, skip_special_tokens=True
@@ -653,7 +506,7 @@ class LLMEngine:
                 attention_mask=full_attention_mask,
                 past_key_values=past_kv,
                 max_new_tokens=max_tokens,
-                temperature=eff_temp,
+                temperature=cfg.TEMPERATURE,
                 top_p=cfg.TOP_P,
                 top_k=cfg.TOP_K,
                 do_sample=True,
@@ -663,9 +516,6 @@ class LLMEngine:
                 streamer=streamer,
             )
 
-            # See _generate_stream() for why _generate_lock is acquired here:
-            # this call must be serialized against every other
-            # model.generate()/model() call across threads/sessions.
             def _run_generate():
                 with self._generate_lock, torch.no_grad():
                     self.model.generate(**gen_kwargs)
@@ -683,11 +533,14 @@ class LLMEngine:
                 f"[KVCache] KV-cache stream failed ({exc}), falling back to plain stream"
             )
             if self._kv_cache:
-                self._kv_cache.invalidate(system_prompt_text)
+                self._kv_cache.invalidate(
+                    token_ids=system_input_ids,
+                    model_id=self.model_id,
+                )
             full_messages = [
                 {"role": "system", "content": system_prompt_text}
             ] + remaining_messages
-            yield from self._generate_stream(full_messages, max_tokens, temperature=eff_temp)
+            yield from self._generate_stream(full_messages, max_tokens)
 
     def generate_response(
         self,
@@ -695,8 +548,6 @@ class LLMEngine:
         history: List[Dict[str, str]],
         user_message: str,
         dynamic_context: str = "",
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
     ) -> str:
         """
         Generate agent response.
@@ -712,8 +563,6 @@ class LLMEngine:
                              Built by build_session_context() in orchestrator.
                              Injected as a context message BEFORE the user turn
                              so the system prompt stays stable across turns.
-            max_tokens: Maximum new tokens to generate (defaults to cfg.MAX_NEW_TOKENS).
-            temperature: Sampling temperature (defaults to cfg.TEMPERATURE).
 
         When the system-prompt KV cache is active (CUDA + KV_CACHE_ENABLED),
         the system prompt tokens are processed only once and their key/value
@@ -722,8 +571,7 @@ class LLMEngine:
         if not self._loaded:
             self.load()
 
-        effective_max_tokens = max_tokens or cfg.MAX_NEW_TOKENS
-        effective_temp = temperature if temperature is not None else cfg.TEMPERATURE
+        max_tokens = cfg.MAX_NEW_TOKENS
 
         try:
             if self._kv_cache is not None:
@@ -742,8 +590,7 @@ class LLMEngine:
                 response = self._generate_with_kv_cache(
                     system_prompt_text=system_prompt,
                     remaining_messages=remaining_messages,
-                    max_tokens=effective_max_tokens,
-                    temperature=effective_temp,
+                    max_tokens=max_tokens,
                 )
             else:
                 messages = [{"role": "system", "content": system_prompt}]
@@ -758,7 +605,7 @@ class LLMEngine:
                         "content": "Understood, I have the context.",
                     })
                 messages.append({"role": "user", "content": user_message})
-                response = self._generate(messages, max_tokens=effective_max_tokens, temperature=effective_temp)
+                response = self._generate(messages)
 
             logger.info(f"[LLM] Generated response: {len(response)} chars")
             return response
@@ -848,8 +695,6 @@ class LLMEngine:
         history: List[Dict[str, str]],
         user_message: str,
         dynamic_context: str = "",
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
     ):
         """
         Streaming version of generate_response().
@@ -864,10 +709,7 @@ class LLMEngine:
         if not self._loaded:
             self.load()
 
-        effective_max_tokens = max_tokens or cfg.MAX_NEW_TOKENS
-        effective_temp = temperature if temperature is not None else cfg.TEMPERATURE
-        logger.info("[DEBUG] Temperature: ", effective_temp)
-        logger.info("[DEBUG] Max tokens: ", effective_max_tokens)
+        max_tokens = cfg.MAX_NEW_TOKENS
 
         if self._kv_cache is not None:
             remaining_messages = list(history)
@@ -885,8 +727,7 @@ class LLMEngine:
             raw = self._generate_with_kv_cache_stream(
                 system_prompt_text=system_prompt,
                 remaining_messages=remaining_messages,
-                max_tokens=effective_max_tokens,
-                temperature=effective_temp,
+                max_tokens=max_tokens,
             )
         else:
             messages = [{"role": "system", "content": system_prompt}]
@@ -902,7 +743,7 @@ class LLMEngine:
                 })
             messages.append({"role": "user", "content": user_message})
 
-            raw = self._generate_stream(messages, max_tokens=effective_max_tokens, temperature=effective_temp)
+            raw = self._generate_stream(messages, max_tokens)
 
         logger.info("[Stream] generate_response_stream() started — yielding tokens")
         yield from self._sentence_stream(raw)
@@ -913,8 +754,6 @@ class LLMEngine:
         history: List[Dict[str, str]],
         user_message: str,
         dynamic_context: str = "",
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
     ):
         """
         Async-generator bridge for generate_response_stream().
@@ -944,8 +783,7 @@ class LLMEngine:
         def _worker():
             try:
                 for chunk in self.generate_response_stream(
-                    system_prompt, history, user_message, dynamic_context,
-                    max_tokens=max_tokens, temperature=temperature,
+                    system_prompt, history, user_message, dynamic_context
                 ):
                     q.put(chunk)
             except Exception as exc:  # noqa: BLE001 — relayed to the caller below
@@ -1748,15 +1586,13 @@ class LLMRequestQueue:
         return self._semaphore
 
     @__import__('contextlib').asynccontextmanager
-    async def acquire(self, timeout_sec: Optional[float] = None):
+    async def acquire(self):
         """
         Context manager for acquiring a queue slot (used by streaming endpoints).
         Yields once the semaphore is acquired, releases it on exit.
         Raises HTTPException(503) if the queue is full or wait times out.
         """
         from fastapi import HTTPException
-
-        effective_timeout = timeout_sec if timeout_sec is not None else self._timeout_sec
 
         with self._lock:
             if self._queued >= self._max_queue_size:
@@ -1776,21 +1612,21 @@ class LLMRequestQueue:
         sem = self._get_semaphore()
         try:
             try:
-                await asyncio.wait_for(sem.acquire(), timeout=effective_timeout)
+                await asyncio.wait_for(sem.acquire(), timeout=self._timeout_sec)
             except asyncio.TimeoutError:
                 with self._lock:
                     self._queued -= 1
                     self._total_rejected += 1
-                logger.warning(f"[LLMQueue] Request timed out after {effective_timeout}s waiting")
+                logger.warning(f"[LLMQueue] Request timed out after {self._timeout_sec}s waiting")
                 log_error(
                     "llm_request_timeout",
-                    f"LLM request waited {effective_timeout}s in queue without being served",
+                    f"LLM request waited {self._timeout_sec}s in queue without being served",
                     severity="WARNING",
-                    error_detail={"timeout_sec": effective_timeout, "in_flight": self._in_flight},
+                    error_detail={"timeout_sec": self._timeout_sec, "in_flight": self._in_flight},
                     source_module="llm_engine",
                     source_function="LLMRequestQueue.acquire",
                 )
-                raise HTTPException(status_code=503, detail=f"LLM did not respond within {effective_timeout}s. Please retry.")
+                raise HTTPException(status_code=503, detail=f"LLM did not respond within {self._timeout_sec}s. Please retry.")
 
             with self._lock:
                 self._queued -= 1
@@ -1808,16 +1644,12 @@ class LLMRequestQueue:
         except HTTPException:
             raise
 
-    async def run(self, fn, *args, timeout_sec: Optional[float] = None, **kwargs):
+    async def run(self, fn, *args, **kwargs):
         """
-        Enqueue an LLM call and run it on a worker thread with timeout support.
+        Enqueue an LLM call and run it on a worker thread.
         """
-        effective_timeout = timeout_sec if timeout_sec is not None else self._timeout_sec
-        async with self.acquire(timeout_sec=effective_timeout):
-            return await asyncio.wait_for(
-                asyncio.to_thread(fn, *args, **kwargs),
-                timeout=effective_timeout,
-            )
+        async with self.acquire():
+            return await asyncio.to_thread(fn, *args, **kwargs)
 
     @property
     def stats(self) -> Dict[str, Any]:

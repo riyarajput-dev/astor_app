@@ -2,11 +2,11 @@
 orchestrator.py — Runtime Orchestration Engine
 ================================================
 The brain of the system. Handles:
-1. Starting conversations (create session, move to start node)
-2. Processing messages (evaluate transitions, execute tools, generate responses)
-3. Node transitions (keyword match → LLM evaluation → move)
-4. Global node handling (out-of-scope, escalation)
-5. Agent swapping (transfer memory between agents)
+  1. Starting conversations (create session, move to start node)
+  2. Processing messages (evaluate transitions, execute tools, generate responses)
+  3. Node transitions (keyword match → LLM evaluation → move)
+  4. Global node handling (out-of-scope, escalation)
+  5. Agent swapping (transfer memory between agents)
 
 This replaces the hardcoded workflow_engine.py with a fully dynamic system
 that reads nodes/edges/tools from JSON (configured via UI).
@@ -18,10 +18,10 @@ import os
 import re
 import time
 from datetime import date
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any
 import asyncio
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from config import cfg
 from error_logger import log_error
@@ -41,54 +41,13 @@ if cfg.USE_DB:
 else:
     from local_agent_loader import local_agent_store as agent_store  # type: ignore[assignment]
 from memory_store import memory_store, Session
-from llm_engine import llm_engine, execute_deterministic_validation, llm_queue
-from gpu_manager import gpu_manager
+from llm_engine import llm_engine, llm_queue
 
 
 
 logger = get_logger(__name__)
 
 orchestrator_router = APIRouter(prefix="/api/chat", tags=["Orchestrator"])
-
-
-def get_session_model_config(session: Session, agent: Optional[Dict] = None) -> Dict[str, Any]:
-    """Retrieve or build the agent's response_engine model configuration with .env fallbacks."""
-    if getattr(session, "model_config", None):
-        return session.model_config
-
-    if not agent:
-        agent = agent_store.get(session.agent_id) or {}
-    config_json = agent.get("agent_config_json") or {}
-    re_cfg = config_json.get("response_engine") if isinstance(config_json, dict) else {}
-    if not isinstance(re_cfg, dict):
-        re_cfg = {}
-
-    model_name = (
-        re_cfg.get("model_name")
-        or re_cfg.get("llm_model")
-        or agent.get("llm_model")
-        or "qwen low"
-    )
-    temp = re_cfg.get("temperature")
-    if temp is None:
-        temp = getattr(cfg, "TEMPERATURE", 0.7)
-
-    max_tokens = re_cfg.get("max_output_tokens")
-    if max_tokens is None:
-        max_tokens = getattr(cfg, "MAX_NEW_TOKENS", 60)
-
-    timeout_ms = re_cfg.get("model_timeout_ms")
-    if timeout_ms is None:
-        timeout_ms = getattr(cfg, "LLM_REQUEST_TIMEOUT_SEC", 60) * 1000
-
-    m_cfg = {
-        "model_name": str(model_name),
-        "temperature": float(temp),
-        "max_output_tokens": int(max_tokens),
-        "model_timeout_ms": int(timeout_ms),
-    }
-    session.model_config = m_cfg
-    return m_cfg
 
 _STORE_TAG_PATTERN = re.compile(r'\[STORE:\s*(.+?)\]', re.DOTALL)
 
@@ -102,11 +61,15 @@ def extract_and_store_variables(response_text: str, session: "Session") -> str:
         for pair in raw_pairs:
             if '=' in pair:
                 key, value = pair.strip().split('=', 1)
-                key = key.strip()
-                value = value.strip()
-                if key and value:
-                    session.set_variable(key, value)
-                    stored[key] = value
+            elif ':' in pair:
+                key, value = pair.strip().split(':', 1)
+            else:
+                continue
+            key = key.strip()
+            value = value.strip()
+            if key and value:
+                session.set_variable(key, value)
+                stored[key] = value
         if stored:
             logger.info(f"[STORE] Extracted {len(stored)} variables from LLM response: {list(stored.keys())}")
         # Remove all [STORE: ...] tags from response
@@ -116,12 +79,11 @@ def extract_and_store_variables(response_text: str, session: "Session") -> str:
 # Static text, safe to KV-cache. Applies to every agent so a per-tool note is
 # only needed when a tool's *stub behavior* isn't obvious from its name.
 ASYNC_TOOL_INSTRUCTIONS = (
-    "Some tool results say \"Tool Dispatched\" instead of giving a real answer — "
-    "that tool is running in the background. When you see this: do NOT say you "
-    "are \"processing\" more than once, do NOT call that tool again to check on "
-    "it, and do NOT invent a question just to stall. Move to the next useful "
-    "step, or wait briefly and naturally if there is none. The real result is "
-    "delivered to you automatically on a later turn — weave it in naturally then."
+    "CRITICAL TOOL & SYSTEM RULES:\n"
+    "- NEVER mention tool names, tool IDs (such as 'tool_e84d5b', 'tool_6d4127'), or phrases like 'Tool dispatched' to the customer.\n"
+    "- Tool executions and API calls are strictly internal and must remain completely invisible to the customer.\n"
+    "- When a tool runs in the background, speak naturally to the customer as a human agent without revealing technical details.\n"
+    "- When you see 'Tool Dispatched', the tool is running in background: do NOT say you are processing more than once, do NOT call it again to check on it, and do NOT stall. Continue the conversation naturally."
 )
 
 
@@ -201,6 +163,8 @@ def _build_node_cache_from_config(config_json: Dict) -> Dict[str, Dict]:
             "is_global": node.get("is_global", False),
             "max_turns": node.get("max_turns", 3),
             "transitions": transitions,
+
+            "validation_spec": node.get("validation_spec", {}),
             "created_at": "",
         }
         cache[node["id"]] = internal_node
@@ -213,7 +177,6 @@ def _build_node_cache_from_config(config_json: Dict) -> Dict[str, Dict]:
 class StartChatRequest(BaseModel):
     agent_id: str = Field(..., description="Agent ID")
     mobile: Optional[str] = Field(None, description="Customer mobile for data loading")
-    variables: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optional caller/runtime prompt variables")
 
 
 class StartChatResponse(BaseModel):
@@ -223,26 +186,12 @@ class StartChatResponse(BaseModel):
     greeting: str
     current_node: str
     current_node_name: str
-    variables: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatRequest(BaseModel):
-    session_id: Optional[str] = Field(None, description="Session ID (auto-created if omitted)")
-    message: Optional[str] = Field(None, description="User message")
-    user_message: Optional[str] = Field(None, description="Alias for user message")
-    agent_id: Optional[str] = Field(None, description="Optional agent ID if session_id is omitted")
-    history: List[Dict[str, str]] = Field(default_factory=list, description="Optional conversation history")
+    session_id: str = Field(..., description="Session ID")
+    message: str = Field(..., min_length=1, description="User message")
     image_base64: Optional[str] = Field(None, description="Optional base64 image payload")
-    variables: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optional runtime prompt variables")
-
-    @model_validator(mode="before")
-    @classmethod
-    def resolve_message_fields(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            msg = data.get("message") or data.get("user_message") or ""
-            data["message"] = msg
-            data["user_message"] = msg
-        return data
 
 
 class ChatResponse(BaseModel):
@@ -275,8 +224,6 @@ LOAN_RELATED_WORDS = [
     "loan", "emi", "payment", "pay", "account", "balance",
     "transaction", "charge", "due", "overdue", "outstanding",
     "installment", "principal", "interest", "ptp", "promise",
-    "bank", "sbi", "calling", "call", "regarding", "purpose", "speaking",
-    "anurag", "yes", "ha", "haan", "who is this", "tell me", "closure", "foreclosure",
     # Hindi/Hinglish (Roman script)
     "paisa", "paise", "rupaye", "rupya", "kist", "kisht",
     "bakaya", "udhaar", "karza", "karz", "khata", "jama",
@@ -415,28 +362,40 @@ def resolve_template(template: str, variables: Dict) -> str:
 
 # ── Pre-Execution Variable Extraction ────────────────────────────────────────
 
+def _extract_template_vars(obj: Any) -> set:
+    """Recursively extract all {Variable} placeholder names from a dict/list/str template."""
+    vars_set = set()
+    if isinstance(obj, dict):
+        for v in obj.values():
+            vars_set.update(_extract_template_vars(v))
+    elif isinstance(obj, list):
+        for v in obj:
+            vars_set.update(_extract_template_vars(v))
+    elif isinstance(obj, str):
+        vars_set.update(re.findall(r"\{(\w+)\}", obj))
+    return vars_set
+
+
 def _get_tool_required_variables(tool_id: str) -> List[str]:
     """Extract all {Variable} placeholder names from a tool's endpoint and request_body."""
     tool = tool_store.get(tool_id)
     if not tool:
         return []
-    all_vars = set()
-    all_vars.update(re.findall(r"\{(\w+)\}", tool.get("endpoint", "")))
-    
-    def extract_vars_from_body(body: Any) -> set:
-        vars_set = set()
-        if isinstance(body, dict):
-            for v in body.values():
-                vars_set.update(extract_vars_from_body(v))
-        elif isinstance(body, list):
-            for v in body:
-                vars_set.update(extract_vars_from_body(v))
-        elif isinstance(body, str):
-            vars_set.update(re.findall(r"\{(\w+)\}", body))
-        return vars_set
-        
-    all_vars.update(extract_vars_from_body(tool.get("request_body", {})))
+    all_vars = _extract_template_vars(tool.get("endpoint", ""))
+    all_vars.update(_extract_template_vars(tool.get("request_body", {})))
     return list(all_vars)
+
+
+def _get_node_tool_output_vars(node: Optional[Dict]) -> set:
+    """Return output variable names produced by a node's tools (plus retry error keys)."""
+    output_vars = set(_RETRY_ERROR_KEYS)
+    if not node:
+        return output_vars
+    for tid in node.get("tools", []):
+        tool = tool_store.get(tid)
+        if tool:
+            output_vars.update(_extract_template_vars(tool.get("response_body", {})))
+    return output_vars
 
 
 async def extract_and_execute_tool(
@@ -454,9 +413,12 @@ async def extract_and_execute_tool(
     required_vars = _get_tool_required_variables(tool_id)
     # missing_vars = [v for v in required_vars if not session.variables.get(v)]
 
+    # Exclude server-generated OTP fields from user-message extraction so a
+    # user's phone number or reply never overwrites the system-generated OTP.
+    extractable_vars = [v for v in required_vars if v not in ("GeneratedOTP", "OTP")]
+
     # Fallback for common patterns to avoid reliance on LLM extraction for simple IDs
-    if "MobileNumber" in required_vars:
-        import re
+    if "MobileNumber" in extractable_vars:
         match = re.search(r'\b[6-9]\d{9}\b|\b\d{10}\b', user_message)
         if match:
             mobile = match.group(0)
@@ -466,18 +428,22 @@ async def extract_and_execute_tool(
             session.set_variable("mobile", mobile)
             # missing_vars.remove("MobileNumber")
 
-    llm_extract_vars = [v for v in required_vars if v not in ("InputImage", "InputFile")]
-    if llm_extract_vars and llm_engine.is_loaded:
+    if "PanNumber" in extractable_vars:
+        pan_match = re.search(r'\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\b', user_message)
+        if pan_match:
+            session.set_variable("PanNumber", pan_match.group(0))
+
+    if extractable_vars and llm_engine.is_loaded:
         # if not context:
         #     recent_msgs = session.history[-4:] if session.history else []
         #     context = " | ".join(f"{m['role']}: {m['content']}" for m in recent_msgs)
 
-        extracted = await llm_queue.run(llm_engine.extract_variables, user_message, llm_extract_vars)
+        extracted = await llm_queue.run(llm_engine.extract_variables, user_message, extractable_vars)
         if extracted:
             session.set_variables(extracted)
             logger.info(
                 f"[Orchestrator] Pre-tool extraction for {tool_id}: "
-                f"needed={required_vars} → extracted={list(extracted.keys())}"
+                f"needed={extractable_vars} → extracted={list(extracted.keys())}"
             )
 
     still_missing = [v for v in required_vars if not session.variables.get(v)]
@@ -516,9 +482,13 @@ async def evaluate_transitions(
     if not current_node_data:
         return None
 
-    transitions = current_node_data.get("transitions", [])
-    if not transitions:
+    raw_transitions = current_node_data.get("transitions", [])
+    if not raw_transitions:
         return None
+    transitions = [
+        {**t, "condition": resolve_template(t.get("condition", ""), session.variables)}
+        for t in raw_transitions
+    ]
 
     # If LLM not loaded, can't evaluate
     if not llm_engine.is_loaded:
@@ -554,6 +524,7 @@ async def evaluate_transitions(
         transitions=transitions,
         current_node_name=current_node_data["name"],
         conversation_context=context,
+        session_variables=session.variables,
     )
 
     return target
@@ -567,16 +538,34 @@ async def decide_transition_and_tool(
     skip_transition: bool = False,
 ) -> "tuple[Optional[str], Optional[str]]":
     """
-    Flow-mode combined decision: evaluate transitions AND agent-level tool
+    Flow-mode combined decision: evaluate transitions AND node-level tool
     intent using as few LLM calls as possible (ideally one instead of two).
     Preserves the existing no-LLM fast paths (catch-all transition, no
     transitions, no tools) so calls are only spent when actually needed.
 
+    Only the tools explicitly listed on the current node are offered to the
+    LLM — agent-level tools that are NOT on the current node are excluded.
+    Tools already executed deterministically by maybe_run_node_tools() this
+    turn (session.node_tools_executed == True) are also excluded to prevent
+    double-execution.
+
     Returns (target_node_id_or_None, tool_result_summary_or_None).
     """
-    transitions = [] if skip_transition else (node.get("transitions", []) if node else [])
+    raw_transitions = [] if skip_transition else (node.get("transitions", []) if node else [])
+    transitions = [
+        {**t, "condition": resolve_template(t.get("condition", ""), session.variables)}
+        for t in raw_transitions
+    ]
+    
 
-    tool_ids = set(agent.get("tools", []))
+    # Use only the current node's tools — not all agent-level tools.
+    # If maybe_run_node_tools() already fired the node's tools this turn
+    # (all variables_needed were satisfied), skip tool selection entirely
+    # to prevent double-execution.
+    if node and not session.node_tools_executed:
+        tool_ids = set(node.get("tools", []))
+    else:
+        tool_ids = set()
     available_tools = []
     for tid in tool_ids:
         tool = tool_store.get(tid)
@@ -584,7 +573,7 @@ async def decide_transition_and_tool(
         # image is actually pending — the tool has no real file data to send,
         # so letting the LLM pick it anyway dispatches the call with an
         # unresolved {InputImage}/{InputFile} placeholder instead of real bytes.
-        if tool and _has_input_image(tool.get("request_body", {})) and not (session.variables.get("InputImage") or session.variables.get("InputFile")):
+        if tool and _has_input_image(tool.get("request_body", {})) and not (session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile")):
             continue
         if tool:
             available_tools.append({
@@ -617,6 +606,7 @@ async def decide_transition_and_tool(
             current_node_name=node["name"],
             available_tools=available_tools,
             conversation_context=context,
+            session_variables=session.variables,
         )
         target_node_id = decision.get("transition")
         tool_id = decision.get("tool_id")
@@ -639,6 +629,25 @@ async def decide_transition_and_tool(
                 logger.info(f"[Orchestrator] Combined-decision tool executed: {tool_id} | new vars: {len(new_vars)}")
             tool_result = format_tool_result(tool_id, new_vars)
 
+    # Guard against transitioning along an explicit success edge (e.g. "{isError} equals to False")
+    # when the current session state has an active error flag.
+    if target_node_id and raw_transitions:
+        has_api_error = str(session.variables.get("isError", "")).lower() == "true"
+        has_pan_error = str(session.variables.get("isPanError", "")).lower() == "true"
+        for rt in raw_transitions:
+            if rt.get("to_node") != target_node_id:
+                continue
+            raw_cond = (rt.get("condition") or "").lower()
+            if (has_api_error and "{iserror}" in raw_cond and "false" in raw_cond) or (
+                has_pan_error and "{ispanerror}" in raw_cond and "false" in raw_cond
+            ):
+                logger.warning(
+                    f"[Orchestrator] Blocked transition → {target_node_id} because error flag is True "
+                    f"(isError={session.variables.get('isError')}, isPanError={session.variables.get('isPanError')})"
+                )
+                target_node_id = None
+                break
+
     return target_node_id, tool_result
 
 
@@ -657,10 +666,10 @@ async def flex_mode_jump(
     node when a new/under-specified flow has vague conditions.
 
     Behavior is gated by cfg.FLEX_MODE_ENABLED:
-    - False  → flex mode is fully off; the conversation simply stays put
-                (max_turns forcing still applies downstream).
-    - True   → the LLM may only pick among the current node's edge targets
-                (i.e. legal transitions), not the whole node list.
+      - False  → flex mode is fully off; the conversation simply stays put
+                 (max_turns forcing still applies downstream).
+      - True   → the LLM may only pick among the current node's edge targets
+                 (i.e. legal transitions), not the whole node list.
     """
     if not llm_engine.is_loaded:
         return None
@@ -742,7 +751,7 @@ async def subagent_tool_execution(
     # Only fire when there is a pending image AND the image tool hasn't already
     # run for this upload (_image_tool_fired sentinel). This prevents re-triggering
     # on the user's next acknowledgement turn (e.g. "Yes, that's correct").
-    if (session.variables.get("InputImage") or session.variables.get("InputFile")) and not session.variables.get("_image_tool_fired"):
+    if (session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile")) and not session.variables.get("_image_tool_fired"):
         image_tool_id = await _find_image_tool(tool_ids, user_message, session, node=node)
         if image_tool_id:
             logger.info(f"[Orchestrator] InputImage/InputFile detected → forcing image tool: {image_tool_id} (subagent)")
@@ -761,7 +770,7 @@ async def subagent_tool_execution(
     for tid in tool_ids:
         tool = tool_store.get(tid)
         # unresolved {InputImage}/{InputFile} placeholder instead of real bytes.
-        if tool and _has_input_image(tool.get("request_body", {})) and not (session.variables.get("InputImage") or session.variables.get("InputFile")):
+        if tool and _has_input_image(tool.get("request_body", {})) and not (session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile")):
             continue
         if tool:
             available_tools.append({
@@ -799,27 +808,7 @@ SUBFLOWS_FILE = os.path.join(cfg.DATA_DIR, "subflows.json")
 
 
 def load_subflows() -> List[Dict]:
-    """Load subflows from PostgreSQL with local JSON fallback."""
-    if cfg.USE_DB:
-        try:
-            from database import execute_query
-            rows = execute_query("SELECT * FROM subflows ORDER BY created_at")
-            if rows:
-                return [
-                    {
-                        "subflow_id": r["subflow_id"],
-                        "name": r.get("name", ""),
-                        "description": r.get("description"),
-                        "nodes": r.get("nodes", []),
-                        "entry_node": r.get("entry_node", ""),
-                        "exit_node": r.get("exit_node", ""),
-                        "created_at": str(r.get("created_at", "")),
-                    }
-                    for r in rows
-                ]
-        except Exception as e:
-            logger.warning(f"[load_subflows] DB query failed, falling back to JSON: {e}")
-
+    """Load subflows from JSON."""
     if os.path.exists(SUBFLOWS_FILE):
         try:
             with open(SUBFLOWS_FILE, "r", encoding="utf-8") as f:
@@ -830,37 +819,16 @@ def load_subflows() -> List[Dict]:
 
 
 def save_subflows(subflows: List[Dict]):
-    """Save subflows to JSON (fallback cache)."""
-    try:
-        os.makedirs(os.path.dirname(SUBFLOWS_FILE), exist_ok=True)
-        with open(SUBFLOWS_FILE, "w", encoding="utf-8") as f:
-            _json.dump(subflows, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        logger.warning(f"[save_subflows] Failed to write fallback JSON: {e}")
+    """Save subflows to JSON."""
+    with open(SUBFLOWS_FILE, "w", encoding="utf-8") as f:
+        _json.dump(subflows, f, indent=2, ensure_ascii=False)
 
 
 def get_subflow(subflow_id: str) -> Optional[Dict]:
-    """Get a subflow by ID (PostgreSQL first, then JSON)."""
-    if cfg.USE_DB:
-        try:
-            from database import execute_one
-            r = execute_one("SELECT * FROM subflows WHERE subflow_id = %s", (subflow_id,))
-            if r:
-                return {
-                    "subflow_id": r["subflow_id"],
-                    "name": r.get("name", ""),
-                    "description": r.get("description"),
-                    "nodes": r.get("nodes", []),
-                    "entry_node": r.get("entry_node", ""),
-                    "exit_node": r.get("exit_node", ""),
-                    "created_at": str(r.get("created_at", "")),
-                }
-        except Exception as e:
-            logger.warning(f"[get_subflow] DB error, falling back to local: {e}")
-
+    """Get a subflow by ID."""
     subflows = load_subflows()
     for sf in subflows:
-        if sf.get("subflow_id") == subflow_id:
+        if sf["subflow_id"] == subflow_id:
             return sf
     return None
 
@@ -955,7 +923,7 @@ def build_node_system_prompt(agent: Dict, node: Dict, session: Session, note: Op
     parts.append(f"INSTRUCTION: {resolve_template(node['prompt'], session.variables)}")
 
     # ── Document OCR image context ────────────────────────────────────────────
-    if session.variables.get("InputImage") or session.variables.get("InputFile"):
+    if session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile"):
         parts.append(
             "\nNOTE: The customer has uploaded a document image. "
             "OCR will be triggered automatically on the correct tool — do NOT ask for the document number manually."
@@ -986,77 +954,178 @@ def build_node_system_prompt(agent: Dict, node: Dict, session: Session, note: Op
     return "\n".join(parts)
 
 
-async def execute_node_tools(node: Dict, session: Session):
-    """Execute tools assigned to a node (function nodes run tools on entry)."""
+_RETRY_ERROR_KEYS = (
+    "isError",
+    "APIErrorMessage",
+    "ErrorType",
+    "SmsStatus",
+    "isPanError",
+    "ErrorMessage",
+    "IsVerified",
+)
+
+
+async def execute_node_tools(node: Dict, session: Session) -> Optional[str]:
+    """Execute tools assigned to a node (function nodes run tools on entry).
+
+    Returns a formatted tool-result string (or None) and marks
+    `session.node_tools_executed = True` so decide_transition_and_tool()
+    does not fire the same tool again on the entry turn.
+    """
     tool_ids = node.get("tools", [])
+    if node.get("type") != "function" or not tool_ids:
+        return None
+
+    results = []    
     for tool_id in tool_ids:
-        if node.get("type") == "function":
-            # Function nodes always execute tools
-            new_vars = await dispatch_tool(tool_id, session.variables, session.session_id)
-            if is_async_stub(new_vars):
-                logger.info(f"[Orchestrator] Function node tool dispatched async: {tool_id} | job={new_vars.get('_async_job_id')}")
-            else:
-                session.set_variables(new_vars)
-        # Conversation/subagent nodes — tools executed by orchestrator when needed
+        new_vars = await dispatch_tool(tool_id, session.variables, session.session_id)
+        if is_async_stub(new_vars):
+            logger.info(f"[Orchestrator] Function node tool dispatched async: {tool_id} | job={new_vars.get('_async_job_id')}")
+            formatted = format_tool_result(tool_id, new_vars)
+            if formatted:
+                results.append(formatted)
+        elif new_vars:
+            session.set_variables(new_vars)
+            formatted = format_tool_result(tool_id, new_vars)
+            if formatted:
+                results.append(formatted)
+
+    session.node_tools_executed = True
+    return "\n\n".join(results) if results else None
 
 
 async def extract_node_variables(session: Session, node: Optional[Dict], user_message: str) -> Dict[str, str]:
     """
-    Extract structured fields (e.g. DOB, PTPDate, PTPAmount) that this node needs
+    Extract structured fields (e.g. DOB, PTPDate, PTPAmount, PAN) that this node needs
     from the customer's free-text reply, and store them as session variables.
-    Only asks the LLM for fields that are declared in variables_needed and not
-    already known — existing values (e.g. from CBS lookup) are left untouched.
+
+    Excludes tool-output variables (e.g. PanName, PanDOB, isPanError, ErrorMessage)
+    so the extractor focuses on user-provided inputs and updates them reliably on retry.
     """
     if not node:
         return {}
 
-    # Fast-path regex for phone number / MobileNumber (no LLM required)
-
-    if not llm_engine.is_loaded:
-        return {}
-
     needed = node.get("variables_needed", [])
-    missing = [v for v in needed if not session.variables.get(v)]
-    if not missing:
+    if not needed:
         return {}
 
-    recent_msgs = session.history[-4:] if session.history else []
-    context = " | ".join(f"{m['role']}: {m['content'][:50]}" for m in recent_msgs)
+    output_vars = _get_node_tool_output_vars(node)
+    input_needed = [v for v in needed if v not in output_vars]
+    if not input_needed:
+        return {}
 
-    extracted = await llm_queue.run(llm_engine.extract_variables, user_message, missing, context)
-    if extracted:
-        session.set_variables(extracted)
-        logger.info(f"[Orchestrator] Extracted variables: {list(extracted.keys())} for node={node.get('node_id')}")
+    has_prior_error = (
+        str(session.variables.get("isError", "")).lower() == "true"
+        or str(session.variables.get("isPanError", "")).lower() == "true"
+        or session.variables.get("IsVerified") == "False"
+    )
+
+    extracted: Dict[str, str] = {}
+    if llm_engine.is_loaded:
+        recent_msgs = session.history[-4:] if session.history else []
+        context = " | ".join(f"{m['role']}: {m['content'][:50]}" for m in recent_msgs)
+        extracted = await llm_queue.run(llm_engine.extract_variables, user_message, input_needed, context) or {}
+
+    # Deterministic pattern fallbacks so valid or retried PanNumber / MobileNumber
+    # inputs are never dropped by a small LLM extractor.
+    if "PanNumber" in input_needed:
+        pan_match = re.search(r'\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\b', user_message)
+        if pan_match:
+            extracted["PanNumber"] = pan_match.group(0)
+        elif "PanNumber" not in extracted and has_prior_error:
+            cand_match = re.search(r'\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{4,15}\b', user_message)
+            if cand_match:
+                extracted["PanNumber"] = cand_match.group(0)
+
+    if "MobileNumber" in input_needed and "MobileNumber" not in extracted and has_prior_error:
+        mob_match = re.search(r'\b\d{5,15}\b', user_message)
+        if mob_match:
+            extracted["MobileNumber"] = mob_match.group(0)
+
+    if not extracted:
+        return {}
+
+    # Prevent a 4-6 digit OTP reply on an already-verified SMS send from
+    # overwriting a valid 10-digit MobileNumber.
+    if (
+        "MobileNumber" in extracted
+        and str(session.variables.get("isError", "")).lower() == "false"
+        and session.variables.get("MobileNumber")
+        and len(re.sub(r"\D", "", str(extracted["MobileNumber"]))) < 10
+    ):
+        logger.info("[Orchestrator] Ignoring short MobileNumber extraction during OTP entry (isError=False)")
+        extracted.pop("MobileNumber", None)
+        if not extracted:
+            return {}
+
+    value_changed = any(session.variables.get(k) != v for k, v in extracted.items())
+
+    # Clear stale tool outputs & error flags before persisting updated inputs
+    # so downstream transition & tool checks evaluate fresh results.
+    if has_prior_error or value_changed:
+        for stale_key in output_vars:
+            if stale_key not in input_needed:
+                session.variables.pop(stale_key, None)
+
+    session.set_variables(extracted)
+    logger.info(f"[Orchestrator] Extracted variables: {list(extracted.keys())} for node={node.get('node_id')}")
+
+    # Reset tool execution guard only when a value changed or retrying after error
+    if has_prior_error or value_changed:
+        session.node_tools_executed = False
     return extracted
 
 
-async def maybe_run_node_tools(session: Session, node: Optional[Dict]):
+async def maybe_run_node_tools(session: Session, node: Optional[Dict]) -> Optional[str]:
     """
-    Deterministically run a node's tools once all of its variables_needed are
-    satisfied (e.g. verify identity once DOB is known, create PTP once date+amount
-    are known). Runs at most once per node visit — reset when the session moves
-    to a new node (see Session.move_to_node).
+    Deterministically run a node's tools once all of its input variables_needed
+    are satisfied (e.g. PanNumber, MobileNumber, DOB). Tool-output variables
+    (e.g. PanName, isPanError) are excluded from the readiness check so clearing
+    stale outputs on retry never prevents the tool from re-running.
     """
-    if not node or session.node_tools_executed:
-        return
+    if not node:
+        return None
+
+    # For conversation/subagent nodes, reset on retry turns (node_turns > 1) so
+    # corrected inputs trigger a fresh tool call. Function nodes only reset via
+    # extract_node_variables() to avoid re-firing (e.g. re-sending OTP) on non-input turns.
+    if node.get("type") != "function" and session.node_turns > 1 and session.node_tools_executed:
+        session.node_tools_executed = False
+        logger.info(
+            f"[Orchestrator] Resetting node_tools_executed on retry turn "
+            f"(node_turns={session.node_turns}) — allowing tool re-run with corrected input"
+        )
+
+    if session.node_tools_executed:
+        return None
 
     tool_ids = node.get("tools", [])
     if not tool_ids:
-        return
+        return None
 
     needed = node.get("variables_needed", [])
-    if needed and not all(session.variables.get(v) for v in needed):
-        return
+    output_vars = _get_node_tool_output_vars(node)
+    input_needed = [v for v in needed if v not in output_vars]
+    if input_needed and not all(session.variables.get(v) for v in input_needed):
+        return None
 
+    results = []
     for tool_id in tool_ids:
         new_vars = await dispatch_tool(tool_id, session.variables, session.session_id)
         if is_async_stub(new_vars):
             logger.info(f"[Orchestrator] Node tool dispatched async: {tool_id} | job={new_vars.get('_async_job_id')}")
+            formatted = format_tool_result(tool_id, new_vars)
+            if formatted:
+                results.append(formatted)
         elif new_vars:
             session.set_variables(new_vars)
             logger.info(f"[Orchestrator] Node tool auto-executed: {tool_id} | new vars: {list(new_vars.keys())}")
+            formatted = format_tool_result(tool_id, new_vars)
+            if formatted:
+                results.append(formatted)
 
     session.node_tools_executed = True
+    return "\n\n".join(results) if results else None
 
 
 # ── Image-Tool Detector ──────────────────────────────────────────────────────
@@ -1150,13 +1219,24 @@ def _clear_image_from_session(session: "Session", new_vars: Dict) -> None:
     Called by any code path that just executed an image tool.  Inspects the
     `_clear_input_image` sentinel that `execute_tool()` sets when it consumed
     {InputImage}, then:
-    - Pops `InputImage` and `_image_pending` from the session
-    - Sets `_image_tool_fired = "true"` so the OCR fast-path won't re-trigger
+      - Deletes the temp file from disk (InputImagePath)
+      - Pops `InputImage`, `InputFile`, `InputImagePath` and `_image_pending`
+        from the session
+      - Sets `_image_tool_fired = "true"` so the OCR fast-path won't re-trigger
         on subsequent turns (until a new upload resets the sentinel)
-    - Removes `_clear_input_image` from `new_vars` so private keys don't leak
+      - Removes `_clear_input_image` from `new_vars` so private keys don't leak
         into the LLM prompt or the caller's variable store
     """
     if new_vars.pop("_clear_input_image", None):
+        # Delete the temp file from disk
+        img_path = session.variables.pop("InputImagePath", None)
+        if img_path:
+            try:
+                os.unlink(img_path)
+                logger.info(f"[ImageTool] Deleted temp image file: {img_path}")
+            except OSError as e:
+                logger.warning(f"[ImageTool] Could not delete temp image file {img_path}: {e}")
+
         session.variables.pop("InputImage", None)
         session.variables.pop("InputFile", None)
         session.variables.pop("_image_pending", None)
@@ -1199,7 +1279,7 @@ async def auto_tool_call(
     # Only fire when there is a pending image AND the image tool hasn't already
     # run for this upload (_image_tool_fired sentinel). This prevents re-triggering
     # on the user's next acknowledgement turn (e.g. "Yes, that's correct").
-    if (session.variables.get("InputImage") or session.variables.get("InputFile")) and not session.variables.get("_image_tool_fired"):
+    if (session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile")) and not session.variables.get("_image_tool_fired"):
         image_tool_id = await _find_image_tool(tool_ids, user_message, session, node=node)
         if image_tool_id:
             logger.info(f"[AutoTool] InputImage/InputFile detected → forcing image tool: {image_tool_id}")
@@ -1220,7 +1300,7 @@ async def auto_tool_call(
     for tid in tool_ids:
         tool = tool_store.get(tid)
         # unresolved {InputImage}/{InputFile} placeholder instead of real bytes.
-        if tool and _has_input_image(tool.get("request_body", {})) and not (session.variables.get("InputImage") or session.variables.get("InputFile")):
+        if tool and _has_input_image(tool.get("request_body", {})) and not (session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile")):
             continue
         if tool:
             available_tools.append({
@@ -1295,7 +1375,7 @@ def build_single_prompt_system(
         parts.append(f"\nTone: Be {personality}.")
 
     # ── Document OCR image context ────────────────────────────────────────────
-    if session.variables.get("InputImage") or session.variables.get("InputFile"):
+    if session.variables.get("InputImagePath") or session.variables.get("InputImage") or session.variables.get("InputFile"):
         parts.append(
             "\nNOTE: The customer has uploaded a document image. "
             "OCR will be triggered automatically on the correct tool — do NOT ask for the document number manually."
@@ -1455,12 +1535,12 @@ async def process_message(session_id: str, user_message: str) -> Dict:
     Process a user message through the orchestrator.
 
     Flow:
-    1. Get session & agent
-    2. Check global nodes (out-of-scope, escalation)
-    3. Evaluate transitions from current node
-    4. If transition → move to new node, execute tools if function node
-    5. Build prompt → Generate LLM response
-    6. Return response
+      1. Get session & agent
+      2. Check global nodes (out-of-scope, escalation)
+      3. Evaluate transitions from current node
+      4. If transition → move to new node, execute tools if function node
+      5. Build prompt → Generate LLM response
+      6. Return response
     """
     start_time = time.perf_counter()
 
@@ -1500,12 +1580,6 @@ async def process_message(session_id: str, user_message: str) -> Dict:
             source_function="chat_message",
         )
         raise HTTPException(status_code=404, detail=f"Agent not found: {session.agent_id}")
-
-    m_cfg = get_session_model_config(session, agent)
-    await gpu_manager.ensure_model(m_cfg["model_name"])
-    timeout_sec = m_cfg.get("model_timeout_ms", 60000) / 1000.0
-    max_tokens = m_cfg.get("max_output_tokens", cfg.MAX_NEW_TOKENS)
-    temperature = m_cfg.get("temperature", cfg.TEMPERATURE)
 
 
     # ── SINGLE PROMPT MODE — skip all node/transition logic ──────────────
@@ -1576,16 +1650,10 @@ async def process_message(session_id: str, user_message: str) -> Dict:
                 llm_engine.generate_response,
                 system_prompt, history, user_message,
                 dynamic_context=build_session_context(session, combine_tool_results(background_result, tool_result, rag_context) or ""),
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_sec=timeout_sec,
             )
         except Exception as e:
             logger.error(f"[Orchestrator] Single prompt LLM failed: {e}")
-            if agent.get("fallback_message"):
-                response = resolve_template(agent["fallback_message"], session.variables)
-            else:
-                response = "I apologize, I'm having trouble processing that. Could you repeat?"
+            response = "I apologize, I'm having trouble processing that. Could you repeat?"
         t_llm_ms = (time.perf_counter() - t_llm_start) * 1000
         
         # Extract [STORE: ...] tags from LLM response → save to session, strip from output
@@ -1642,16 +1710,10 @@ async def process_message(session_id: str, user_message: str) -> Dict:
                 history[-10:],
                 user_message,
                 dynamic_context=dynamic_context,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_sec=timeout_sec,
             )
         except Exception as e:
             logger.error(f"[Orchestrator] RAG response generation failed: {e}")
-            if agent.get("fallback_message"):
-                response = resolve_template(agent["fallback_message"], session.variables)
-            else:
-                response = "I found information in the knowledge base but couldn't generate a response. Please try again."
+            response = "I found information in the knowledge base but couldn't generate a response. Please try again."
 
         response = extract_and_store_variables(response, session)
         session.add_message("assistant", response)
@@ -1683,7 +1745,7 @@ async def process_message(session_id: str, user_message: str) -> Dict:
             "duration_ms": round(duration_ms, 2),
         }
 
-        # 2b. Input Validation Gate
+    # ── 2b. Input Validation Gate ──────────────────────────────────────────────
     pre_transition_node = get_node(session, session.current_node)
     val_spec = pre_transition_node.get("validation_spec") if pre_transition_node else None
     if val_spec and val_spec.get("rule_type") and val_spec.get("rule_type") != "NONE":
@@ -1717,7 +1779,7 @@ async def process_message(session_id: str, user_message: str) -> Dict:
     #    reply, then deterministically run the node's tools once they're all present.
     pre_transition_node = get_node(session, session.current_node)
     await extract_node_variables(session, pre_transition_node, user_message)
-    await maybe_run_node_tools(session, pre_transition_node)
+    node_tool_result = await maybe_run_node_tools(session, pre_transition_node)
 
     # If this node's tool set an IsVerified flag and it came back False, don't let
     # the LLM transition forward on a guess — keep the customer in this node.
@@ -1732,6 +1794,7 @@ async def process_message(session_id: str, user_message: str) -> Dict:
     target_node_id, tool_result = await decide_transition_and_tool(
         session, agent, pre_transition_node, user_message, skip_transition=verification_failed
     )
+    tool_result = combine_tool_results(node_tool_result, tool_result)
 
     if target_node_id:
         if target_node_id == "__END__":
@@ -1753,15 +1816,20 @@ async def process_message(session_id: str, user_message: str) -> Dict:
         # on_transition_tool, fire it now (Retell-style "→ trigger X → Node Y")
         trigger_result = await fire_transition_tool(pre_transition_node, target_node_id, session)
         if trigger_result:
-            tool_result = f"{tool_result}\n\n{trigger_result}" if tool_result else trigger_result
+            tool_result = combine_tool_results(tool_result, trigger_result)
 
-        session.move_to_node(target_node_id)
-        transitioned = True
+        if target_node_id != session.current_node:
+            session.move_to_node(target_node_id)
+            transitioned = True
 
-        # Execute tools if new node is a function node
-        new_node = get_node(session, target_node_id)
-        if new_node and new_node.get("type") == "function":
-            await execute_node_tools(new_node, session)
+            # Execute tools if new node is a function node
+            new_node = get_node(session, target_node_id)
+            if new_node and new_node.get("type") == "function":
+                entry_tool_result = await execute_node_tools(new_node, session)
+                tool_result = combine_tool_results(tool_result, entry_tool_result)
+        else:
+            logger.info(f"[Orchestrator] Self-loop transition to same node ({target_node_id}) — staying in node")
+            transitioned = False
     else:
         # No edge matched — try Flex Mode: LLM jumps to best-fit node
         # (skipped while verification is blocking — don't let flex mode route
@@ -1773,24 +1841,29 @@ async def process_message(session_id: str, user_message: str) -> Dict:
 
             new_node = get_node(session, flex_target)
             if new_node and new_node.get("type") == "function":
-                await execute_node_tools(new_node, session)
+                entry_tool_result = await execute_node_tools(new_node, session)
+                tool_result = combine_tool_results(tool_result, entry_tool_result)
 
-        # Check max_turns — force transition if exceeded (only if flex mode didn't already move)
+        # Check max_turns — if exceeded, end conversation (__END__)
         if not transitioned:
             current_node_data = get_node(session, session.current_node)
             if current_node_data:
                 max_turns = current_node_data.get("max_turns", 3)
                 if session.node_turns >= max_turns:
-                    # Force transition to first available transition in node
-                    transitions = current_node_data.get("transitions", [])
-                    if transitions:
-                        force_target = transitions[0]["to_node"]
-                        trigger_result = await fire_transition_tool(current_node_data, force_target, session)
-                        if trigger_result:
-                            tool_result = f"{tool_result}\n\n{trigger_result}" if tool_result else trigger_result
-                        session.move_to_node(force_target)
-                        transitioned = True
-                        logger.info(f"[Orchestrator] Max turns exceeded → force transition to {force_target}")
+                    logger.info(f"[Orchestrator] Max turns ({max_turns}) exceeded on node {session.current_node} → ending session (__END__)")
+                    session.end()
+                    end_msg = "We have reached the maximum number of attempts for this step. Thank you for your time. Goodbye."
+                    session.add_message("assistant", end_msg)
+                    duration_ms = (time.perf_counter() - start_time) * 1000
+                    return {
+                        "response": end_msg,
+                        "session_id": session_id,
+                        "agent_name": agent["name"],
+                        "current_node": "__END__",
+                        "current_node_name": "End",
+                        "transitioned": True,
+                        "duration_ms": round(duration_ms, 2),
+                    }
 
     # 4. Get current node
     current_node = get_node(session, session.current_node)
@@ -1858,17 +1931,12 @@ async def process_message(session_id: str, user_message: str) -> Dict:
                 llm_engine.generate_response,
                 system_prompt, history[-10:], user_message,
                 dynamic_context=build_session_context(session, combine_tool_results(background_result, tool_result, rag_context) or ""),
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_sec=timeout_sec,
             )
         except Exception as e:
             logger.error(f"[Orchestrator] LLM failed: {e}")
-            # Fallback to static message, then agent fallback_message, then default
+            # Fallback to static message
             if current_node.get("static_message"):
                 response = resolve_template(current_node["static_message"], session.variables)
-            elif agent.get("fallback_message"):
-                response = resolve_template(agent["fallback_message"], session.variables)
             else:
                 response = "I understand. Could you please provide more details?"
                 
@@ -1919,10 +1987,8 @@ async def start_chat(req: StartChatRequest):
     agent_mode = agent.get("mode", "flow")
 
     # Determine start node and populate node_cache from consolidated JSON
-    if agent_mode in ("single_prompt", "system_prompt") or not agent.get("start_node"):
+    if agent_mode == "single_prompt":
         start_node_id = "__single_prompt__"
-        node_cache = {}
-        start_node = {"id": "__single_prompt__", "name": "Single Prompt", "type": "conversation", "tools": agent.get("tools", [])}
     else:
         start_node_id = agent.get("start_node", "")
         # Try cache from consolidated JSON first
@@ -1951,28 +2017,13 @@ async def start_chat(req: StartChatRequest):
 
     # Create session
     session = memory_store.create_session(agent_id=req.agent_id, start_node=start_node_id)
-    # Bind model configuration and ensure model is loaded on GPU/CPU
-    m_cfg = get_session_model_config(session, agent)
-    await gpu_manager.ensure_model(m_cfg["model_name"])
     # Attach node_cache to session (empty for single_prompt; populated for flow mode)
     if agent_mode != "single_prompt":
         session.node_cache = node_cache
 
-    # Set default variables (Tier 3: Agent defaults & system defaults)
+    # Set default variables
     session.set_variable("LenderName", cfg.LENDER_NAME)
     session.set_variable("Stage", "Chat Start")
-
-    # Load configured agent prompt_variables defaults
-    agent_prompt_vars = agent.get("prompt_variables") or {}
-    if isinstance(agent_prompt_vars, dict):
-        for k, v in agent_prompt_vars.items():
-            if v:
-                session.set_variable(k, v)
-
-    # Load caller-specific runtime variables (Tier 2: Request overrides)
-    if req.variables and isinstance(req.variables, dict):
-        for k, v in req.variables.items():
-            session.set_variable(k, str(v) if v is not None else "")
 
     # Load customer data if mobile provided
     if req.mobile:
@@ -2006,9 +2057,6 @@ async def start_chat(req: StartChatRequest):
                 system_prompt,
                 [],
                 "Start the conversation. Greet the customer.",
-                max_tokens=m_cfg.get("max_output_tokens"),
-                temperature=m_cfg.get("temperature"),
-                timeout_sec=m_cfg.get("model_timeout_ms", 60000) / 1000.0,
             )
         except Exception:
             customer_name = session.get_variable("CustomerName", "Customer")
@@ -2032,7 +2080,6 @@ async def start_chat(req: StartChatRequest):
         greeting=greeting,
         current_node=start_node_id,
         current_node_name=node_name,
-        variables=dict(session.variables),
     )
 
 
@@ -2058,86 +2105,45 @@ async def _save_image_to_messages_db(session_id: str, base64_image: str, node: s
         logger.error(f"[Chat] Failed to persist base64_image to DB: {e}")
 
 
-def _get_or_create_session(req: ChatRequest) -> Session:
-    """Resolve an existing session or auto-create one if session_id is omitted or not found."""
-    sid = req.session_id
-    session = memory_store.get_session(sid) if sid else None
-    if not session:
-        aid = req.agent_id
-        if not aid:
-            all_a = agent_store.list_all()
-            aid = all_a[0]["agent_id"] if all_a else "agent_c5b79748"
-        agent = agent_store.get(aid) or {}
-        agent_mode = agent.get("mode", "flow")
-        start_node_id = agent.get("start_node") or ("__single_prompt__" if agent_mode in ("single_prompt", "system_prompt") else "start")
-        session = memory_store.create_session(agent_id=aid, start_node=start_node_id, session_id=sid if sid else None)
-        req.session_id = session.session_id
-        config_json = agent.get("agent_config_json")
-        if config_json and agent_mode not in ("single_prompt", "system_prompt"):
-            session.node_cache = _build_node_cache_from_config(config_json)
-
-        # Set default variables (Tier 3: Agent defaults & system defaults)
-        session.set_variable("LenderName", cfg.LENDER_NAME)
-        session.set_variable("Stage", "Chat Start")
-        agent_prompt_vars = agent.get("prompt_variables") or {}
-        if isinstance(agent_prompt_vars, dict):
-            for k, v in agent_prompt_vars.items():
-                if v:
-                    session.set_variable(k, v)
-
-        # Load caller-specific runtime variables (Tier 2: Request overrides)
-        if req.variables and isinstance(req.variables, dict):
-            for k, v in req.variables.items():
-                session.set_variable(k, str(v) if v is not None else "")
-
-        logger.info(f"[Orchestrator] Auto-created session: {session.session_id} for agent: {aid}")
-        get_session_model_config(session, agent)
-    else:
-        req.session_id = session.session_id
-        if req.variables and isinstance(req.variables, dict):
-            for k, v in req.variables.items():
-                session.set_variable(k, str(v) if v is not None else "")
-        get_session_model_config(session)
-    return session
-
-
-def _store_uploaded_file_in_session(session: Session, image_base64: str, source_tag: str = "Chat") -> None:
-    """Store an uploaded base64 image/PDF payload in session variables, matching /image/upload."""
-    if not session or not image_base64:
-        return
-    try:
-        # Strip data URI prefix if present (e.g. "data:application/pdf;base64,...")
-        raw_b64 = image_base64.strip()
-        if "," in raw_b64 and raw_b64.split(",", 1)[0].startswith("data:"):
-            raw_b64 = raw_b64.split(",", 1)[1].strip()
-
-        session.variables.pop("_image_tool_fired", None)
-        session.set_variables({
-            "InputImage": raw_b64,
-            "InputFile": raw_b64,
-            "_image_pending": "true",
-        })
-        logger.info(
-            f"[{source_tag}] Stored InputImage/InputFile in session={session.session_id} | "
-            f"base64 len={len(raw_b64)} | pending=true, fired sentinel cleared"
-        )
-
-        # Persist blob to DB in the background — does not block the response
-        asyncio.create_task(
-            _save_image_to_messages_db(session.session_id, image_base64, session.current_node)
-        )
-    except Exception as e:
-        logger.error(f"[{source_tag}] Failed to process incoming image: {e}")
-
-
 @orchestrator_router.post("", response_model=ChatResponse)
 async def chat(req: ChatRequest):
     """Process a user message and return agent response."""
-    session = _get_or_create_session(req)
-    m_cfg = get_session_model_config(session)
-    await gpu_manager.ensure_model(m_cfg["model_name"])
     if req.image_base64:
-        _store_uploaded_file_in_session(session, req.image_base64, source_tag="Chat")
+        session = memory_store.get_session(req.session_id)
+        if session:
+            try:
+                import base64 as _b64
+                import tempfile
+
+                # Strip data URI prefix if present (e.g. "data:image/jpeg;base64,...")
+                raw_b64 = req.image_base64
+                if "," in raw_b64:
+                    raw_b64 = raw_b64.split(",", 1)[1]
+
+                raw_bytes = _b64.b64decode(raw_b64)
+                os.makedirs(cfg.IMAGE_TEMP_DIR, exist_ok=True)
+                tmp = tempfile.NamedTemporaryFile(
+                    delete=False, suffix=".jpg", dir=cfg.IMAGE_TEMP_DIR
+                )
+                tmp.write(raw_bytes)
+                tmp.close()
+                del raw_bytes, raw_b64  # free CPU memory immediately
+
+                # Store only the file path in session — blob never enters session dict
+                session.set_variable("InputImagePath", tmp.name)
+                session.set_variable("_image_pending", "true")
+                session.variables.pop("_image_tool_fired", None)
+                logger.info(
+                    f"[Chat] Image saved to disk: {tmp.name} | session={req.session_id} | "
+                    "pending=true, fired sentinel cleared"
+                )
+
+                # Persist blob to DB in the background — does not block the response
+                asyncio.create_task(
+                    _save_image_to_messages_db(req.session_id, req.image_base64, session.current_node)
+                )
+            except Exception as e:
+                logger.error(f"[Chat] Failed to process incoming image: {e}")
 
     result = await process_message(req.session_id, req.message)
     return ChatResponse(**result)
@@ -2159,21 +2165,50 @@ async def chat_stream(req: ChatRequest):
     LLM response generation is streamed as Server-Sent Events.
     
     SSE format:
-    data: {"type": "token", "content": "Hello"}
-    data: {"type": "token", "content": " how"}
-    data: {"type": "done", "response": "full text", "current_node_name": "...", "transitioned": false, "duration_ms": 1234}
+      data: {"type": "token", "content": "Hello"}
+      data: {"type": "token", "content": " how"}
+      data: {"type": "done", "response": "full text", "current_node_name": "...", "transitioned": false, "duration_ms": 1234}
     """
-    session = _get_or_create_session(req)
-    m_cfg = get_session_model_config(session)
-    await gpu_manager.ensure_model(m_cfg["model_name"])
     if req.image_base64:
-        _store_uploaded_file_in_session(session, req.image_base64, source_tag="Stream")
+        session = memory_store.get_session(req.session_id)
+        if session:
+            try:
+                import base64 as _b64
+                import tempfile
+
+                # Strip data URI prefix if present
+                raw_b64 = req.image_base64
+                if "," in raw_b64:
+                    raw_b64 = raw_b64.split(",", 1)[1]
+
+                raw_bytes = _b64.b64decode(raw_b64)
+                os.makedirs(cfg.IMAGE_TEMP_DIR, exist_ok=True)
+                tmp = tempfile.NamedTemporaryFile(
+                    delete=False, suffix=".jpg", dir=cfg.IMAGE_TEMP_DIR
+                )
+                tmp.write(raw_bytes)
+                tmp.close()
+                del raw_bytes, raw_b64  # free CPU memory immediately
+
+                # Store only the file path in session — blob never enters session dict
+                session.set_variable("InputImagePath", tmp.name)
+                session.set_variable("_image_pending", "true")
+                session.variables.pop("_image_tool_fired", None)
+                logger.info(
+                    f"[Stream] Image saved to disk: {tmp.name} | session={req.session_id} | "
+                    "pending=true, fired sentinel cleared"
+                )
+
+                # Persist blob to DB in the background — does not block streaming
+                asyncio.create_task(
+                    _save_image_to_messages_db(req.session_id, req.image_base64, session.current_node)
+                )
+            except Exception as e:
+                logger.error(f"[Stream] Failed to process incoming image: {e}")
 
     async def event_generator():
         try:
             async for event in _process_message_stream(req.session_id, req.message):
-                if isinstance(event, dict) and event.get("type") == "done" and "session_id" not in event:
-                    event["session_id"] = req.session_id
                 yield f"data: {_json_mod.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
             logger.error(f"[Stream] Error: {e}")
@@ -2182,153 +2217,6 @@ async def chat_stream(req: ChatRequest):
 
     return StreamingResponse(
         event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-# ── Sentence Aggregator for SSE Streaming ─────────────────────────────────────
-
-_ABBREVIATIONS = {
-    'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'vs', 'etc',
-    'rs', 'approx', 'dept', 'govt', 'corp', 'inc', 'ltd', 'co',
-    'e.g', 'i.e', 'no', 'vol', 'jan', 'feb', 'mar', 'apr', 'jun',
-    'jul', 'aug', 'sep', 'oct', 'nov', 'dec'
-}
-_SENTENCE_BOUNDARY_RE = re.compile(r'([.?!]+[\'"\)\]]?)(?:\s+|\n+)|(\n+)')
-
-
-def _extract_complete_sentences(
-    buffer: str,
-    is_done: bool = False,
-    max_words_before_comma: int = 18,
-    max_words_force: int = 30,
-) -> Tuple[List[str], str]:
-    """
-    Extract complete sentences from an incoming text buffer.
-    
-    Handles:
-    - Abbreviations (Mr., Dr., Rs., etc.)
-    - Decimal numbers (15.5, 3.14)
-    - Currency values (Rs. 15,400.50)
-    - Multiple punctuation marks (..., ?!)
-    - Closing quotes/brackets after punctuation ('Yes!' or (Done.))
-    - Run-on sentences exceeding max_words_before_comma by splitting on clause commas
-    - Trailing unfinished clauses are returned in remaining
-    - Flushes remaining buffer when is_done=True
-    """
-    sentences: List[str] = []
-    last_end = 0
-
-    for match in _SENTENCE_BOUNDARY_RE.finditer(buffer):
-        punct = match.group(1) or match.group(2)
-        match_end = match.end()
-        split_pos = match.end(1) if match.group(1) else match.end(2)
-        candidate = buffer[last_end:split_pos].strip()
-
-        # Decimal numbers check: e.g. 15.5
-        if punct.startswith('.') and split_pos < len(buffer) and buffer[split_pos].isdigit():
-            continue
-
-        # Abbreviations check: e.g. Mr., Rs., Dr.
-        words = candidate.split()
-        if words and punct.startswith('.'):
-            last_word = words[-1].rstrip('.?!\"\'')
-            if last_word.lower() in _ABBREVIATIONS:
-                continue
-
-        # Numbered list bullet check: e.g. '1.' at start
-        if words and len(words) == 1 and words[0].rstrip('.').isdigit():
-            continue
-
-        # Ellipsis (...) inside sentence followed by lowercase
-        if punct.startswith('...') or '..' in punct:
-            after_text = buffer[match_end:].lstrip()
-            if after_text and after_text[0].islower():
-                continue
-
-        if candidate:
-            sentences.append(candidate)
-            last_end = match_end
-
-    remaining = buffer[last_end:].lstrip()
-
-    # Run-on sentence protection (split on clause commas or force split if very long)
-    rem_words = remaining.split()
-    if len(rem_words) >= max_words_before_comma:
-        comma_match = re.search(r'[,;:\u2014]\s+', remaining)
-        if comma_match:
-            clause = remaining[:comma_match.start() + 1].strip()
-            if len(clause.split()) >= 6:
-                sentences.append(clause)
-                remaining = remaining[comma_match.end():].lstrip()
-        elif len(rem_words) >= max_words_force:
-            cut_idx = len(' '.join(rem_words[:20]))
-            clause = remaining[:cut_idx].strip()
-            if clause:
-                sentences.append(clause)
-                remaining = remaining[cut_idx:].lstrip()
-
-    if is_done and remaining.strip():
-        sentences.append(remaining.strip())
-        remaining = ""
-
-    return sentences, remaining
-
-
-@orchestrator_router.post("/stream/sentence")
-async def chat_stream_sentence(req: ChatRequest):
-    """
-    Process a user message and stream the LLM response sentence-by-sentence via SSE.
-    
-    Buffers LLM tokens until a full sentence boundary (. ? ! \\n) is reached,
-    then yields a complete sentence event.
-    
-    SSE format:
-    data: {"type": "sentence", "content": "Hello Mr. Sharma, how are you today?", "is_final": false}
-    data: {"type": "sentence", "content": "Your EMI of Rs. 15,400 is due tomorrow.", "is_final": false}
-    data: {"type": "done", "response": "full text", "current_node_name": "...", "transitioned": false, "duration_ms": 1234, "is_final": true}
-    """
-    session = _get_or_create_session(req)
-    m_cfg = get_session_model_config(session)
-    await gpu_manager.ensure_model(m_cfg["model_name"])
-    if req.image_base64:
-        _store_uploaded_file_in_session(session, req.image_base64, source_tag="SentenceStream")
-
-    async def sentence_generator():
-        buffer = ""
-        try:
-            async for event in _process_message_stream(req.session_id, req.message):
-                event_type = event.get("type")
-                if event_type == "token":
-                    buffer += event.get("content", "")
-                    sentences, buffer = _extract_complete_sentences(buffer, is_done=False)
-                    for sentence in sentences:
-                        yield f"data: {_json_mod.dumps({'type': 'sentence', 'content': sentence, 'is_final': False}, ensure_ascii=False)}\n\n"
-                elif event_type == "done":
-                    # Flush any remaining text in buffer before closing
-                    final_sentences, buffer = _extract_complete_sentences(buffer, is_done=True)
-                    for sentence in final_sentences:
-                        yield f"data: {_json_mod.dumps({'type': 'sentence', 'content': sentence, 'is_final': False}, ensure_ascii=False)}\n\n"
-                    # Forward the final completion metadata event with is_final=True
-                    done_event = dict(event)
-                    done_event["is_final"] = True
-                    yield f"data: {_json_mod.dumps(done_event, ensure_ascii=False)}\n\n"
-                else:
-                    # Forward error or other events as-is
-                    yield f"data: {_json_mod.dumps(event, ensure_ascii=False)}\n\n"
-
-        except Exception as e:
-            logger.error(f"[SentenceStream] Error: {e}")
-            error_event = {"type": "error", "content": str(e), "is_final": True}
-            yield f"data: {_json_mod.dumps(error_event)}\n\n"
-
-    return StreamingResponse(
-        sentence_generator(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -2355,19 +2243,13 @@ async def _process_message_stream(session_id: str, user_message: str):
     # Block messages after session ended
     if session.status == "completed" or session.current_node == "__END__":
         yield {"type": "done", "response": "This call has ended. Thank you.",
-            "current_node_name": "End", "transitioned": False, "duration_ms": 0}
+               "current_node_name": "End", "transitioned": False, "duration_ms": 0}
         return
 
     agent = agent_store.get(session.agent_id)
     if not agent:
         yield {"type": "error", "content": f"Agent not found: {session.agent_id}"}
         return
-
-    m_cfg = get_session_model_config(session, agent)
-    await gpu_manager.ensure_model(m_cfg["model_name"])
-    timeout_sec = m_cfg.get("model_timeout_ms", 60000) / 1000.0
-    max_tokens = m_cfg.get("max_output_tokens", cfg.MAX_NEW_TOKENS)
-    temperature = m_cfg.get("temperature", cfg.TEMPERATURE)
 
     # ── SINGLE PROMPT MODE ───────────────────────────────────────────────
     if agent.get("mode") == "single_prompt":
@@ -2377,16 +2259,16 @@ async def _process_message_stream(session_id: str, user_message: str):
         if len(session.history) >= 30:
             session.end()
             yield {"type": "done", "response": "Thank you for your time. This call is now complete. Goodbye.",
-                "current_node_name": "Single Prompt", "transitioned": False,
-                "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
+                   "current_node_name": "Single Prompt", "transitioned": False,
+                   "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
             return
 
         bye_words = ["bye", "goodbye", "bye bye", "good bye", "tata", "alvida"]
         if user_message.lower().strip() in bye_words:
             session.end()
             yield {"type": "done", "response": "Thank you for your time. Have a wonderful day. Goodbye.",
-                "current_node_name": "Single Prompt", "transitioned": False,
-                "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
+                   "current_node_name": "Single Prompt", "transitioned": False,
+                   "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
             return
 
         # Retrieve before tools so every active user turn gets a RAG-first check.
@@ -2414,29 +2296,26 @@ async def _process_message_stream(session_id: str, user_message: str):
         # Stream LLM response
         full_response = []
         try:
-            async with llm_queue.acquire(timeout_sec=timeout_sec):
+            async with llm_queue.acquire():
                 async for token in llm_engine.agenerate_response_stream(
-                    system_prompt, history, user_message, dynamic_context=dynamic_ctx,
-                    max_tokens=max_tokens, temperature=temperature,
+                    system_prompt, history, user_message, dynamic_context=dynamic_ctx
                 ):
                     full_response.append(token)
                     yield {"type": "token", "content": token}
         except Exception as e:
             logger.error(f"[Stream] LLM failed: {e}")
-            if agent.get("fallback_message"):
-                fallback = resolve_template(agent["fallback_message"], session.variables)
-            else:
-                fallback = "I apologize, I'm having trouble processing that. Could you repeat?"
+            fallback = "I apologize, I'm having trouble processing that. Could you repeat?"
             full_response = [fallback]
             yield {"type": "token", "content": fallback}
 
-        response_text = "".join(full_response)
+        # Extract [STORE: ...] tags from LLM response → save to session, strip from output
+        response_text = extract_and_store_variables("".join(full_response), session)
         session.add_message("assistant", response_text)
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         yield {"type": "done", "response": response_text,
-            "current_node_name": "Single Prompt", "transitioned": False,
-            "duration_ms": duration_ms}
+               "current_node_name": "Single Prompt", "transitioned": False,
+               "duration_ms": duration_ms}
         return
 
     # ── FLOW MODE ────────────────────────────────────────────────────────
@@ -2461,23 +2340,18 @@ async def _process_message_stream(session_id: str, user_message: str):
         dynamic_context = build_session_context(session, rag_context or "")
         full_response = []
         try:
-            async with llm_queue.acquire(timeout_sec=timeout_sec):
+            async with llm_queue.acquire():
                 async for token in llm_engine.agenerate_response_stream(
                     system_prompt,
                     history[-10:],
                     user_message,
                     dynamic_context=dynamic_context,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
                 ):
                     full_response.append(token)
                     yield {"type": "token", "content": token}
         except Exception as e:
             logger.error(f"[Stream] RAG response generation failed: {e}")
-            if agent.get("fallback_message"):
-                fallback = resolve_template(agent["fallback_message"], session.variables)
-            else:
-                fallback = "I found information in the knowledge base but couldn't generate a response. Please try again."
+            fallback = "I found information in the knowledge base but couldn't generate a response. Please try again."
             full_response = [fallback]
             yield {"type": "token", "content": fallback}
 
@@ -2504,13 +2378,11 @@ async def _process_message_stream(session_id: str, user_message: str):
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         yield {"type": "token", "content": intercept_response}
         yield {"type": "done", "response": intercept_response,
-            "current_node_name": current_node["name"] if current_node else "Unknown",
-            "transitioned": False, "duration_ms": duration_ms}
+               "current_node_name": current_node["name"] if current_node else "Unknown",
+               "transitioned": False, "duration_ms": duration_ms}
         return
 
-    # Extract variables + run node tools
-    pre_transition_node = get_node(session, session.current_node)
-        # 2b. Input Validation Gate (Streaming)
+    # ── 2b. Input Validation Gate ──────────────────────────────────────────────
     pre_transition_node = get_node(session, session.current_node)
     val_spec = pre_transition_node.get("validation_spec") if pre_transition_node else None
     if val_spec and val_spec.get("rule_type") and val_spec.get("rule_type") != "NONE":
@@ -2518,29 +2390,32 @@ async def _process_message_stream(session_id: str, user_message: str):
         is_valid, extracted_val, val_err = execute_deterministic_validation(user_message, val_spec)
         if not is_valid:
             logger.info(
-                f"[OrchestratorStream] Input validation FAILED on node {session.current_node} "
+                f"[Stream] Input validation FAILED on node {session.current_node} "
                 f"('{pre_transition_node.get('name')}') for input: '{user_message[:50]}' | "
                 f"error: {val_err}"
             )
             err_response = val_err or pre_transition_node.get("static_message") or "Please provide valid information to proceed."
             session.add_message("assistant", err_response)
-            duration_ms = (time.perf_counter() - start_time) * 1000
+            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
+            yield {"type": "token", "content": err_response}
             yield {
                 "type": "done",
                 "response": err_response,
                 "current_node_name": pre_transition_node["name"] if pre_transition_node else "Unknown",
                 "transitioned": False,
-                "duration_ms": round(duration_ms, 2),
+                "duration_ms": duration_ms,
             }
             return
         else:
             needed = pre_transition_node.get("variables_needed", [])
             if needed and extracted_val:
                 session.set_variables({needed[0]: extracted_val})
-                logger.info(f"[OrchestratorStream] Validation passed. Directly assigned {needed[0]}={extracted_val}")
+                logger.info(f"[Stream] Validation passed. Directly assigned {needed[0]}={extracted_val}")
 
+    # Extract variables + run node tools
+    pre_transition_node = get_node(session, session.current_node)
     await extract_node_variables(session, pre_transition_node, user_message)
-    await maybe_run_node_tools(session, pre_transition_node)
+    node_tool_result = await maybe_run_node_tools(session, pre_transition_node)
 
     verification_failed = session.variables.get("IsVerified") == "False"
 
@@ -2552,6 +2427,7 @@ async def _process_message_stream(session_id: str, user_message: str):
     target_node_id, tool_result = await decide_transition_and_tool(
         session, agent, pre_transition_node, user_message, skip_transition=verification_failed
     )
+    tool_result = combine_tool_results(node_tool_result, tool_result)
 
     if target_node_id:
         if target_node_id == "__END__":
@@ -2561,20 +2437,25 @@ async def _process_message_stream(session_id: str, user_message: str):
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             yield {"type": "token", "content": end_msg}
             yield {"type": "done", "response": end_msg,
-                "current_node_name": "End", "transitioned": True, "duration_ms": duration_ms}
+                   "current_node_name": "End", "transitioned": True, "duration_ms": duration_ms}
             return
 
         # Fire transition tool if declared
         trigger_result = await fire_transition_tool(pre_transition_node, target_node_id, session)
         if trigger_result:
-            tool_result = f"{tool_result}\n\n{trigger_result}" if tool_result else trigger_result
+            tool_result = combine_tool_results(tool_result, trigger_result)
 
-        session.move_to_node(target_node_id)
-        transitioned = True
+        if target_node_id != session.current_node:
+            session.move_to_node(target_node_id)
+            transitioned = True
 
-        new_node = get_node(session, target_node_id)
-        if new_node and new_node.get("type") == "function":
-            await execute_node_tools(new_node, session)
+            new_node = get_node(session, target_node_id)
+            if new_node and new_node.get("type") == "function":
+                entry_tool_result = await execute_node_tools(new_node, session)
+                tool_result = combine_tool_results(tool_result, entry_tool_result)
+        else:
+            logger.info(f"[Stream] Self-loop transition to same node ({target_node_id}) — staying in node")
+            transitioned = False
     else:
         # Flex mode
         flex_target = None if verification_failed else await flex_mode_jump(session, agent, user_message)
@@ -2583,22 +2464,24 @@ async def _process_message_stream(session_id: str, user_message: str):
             transitioned = True
             new_node = get_node(session, flex_target)
             if new_node and new_node.get("type") == "function":
-                await execute_node_tools(new_node, session)
+                entry_tool_result = await execute_node_tools(new_node, session)
+                tool_result = combine_tool_results(tool_result, entry_tool_result)
 
-        # Max turns check
+        # Max turns check — if exceeded, end conversation (__END__)
         if not transitioned:
             current_node_data = get_node(session, session.current_node)
             if current_node_data:
                 max_turns = current_node_data.get("max_turns", 3)
                 if session.node_turns >= max_turns:
-                    transitions = current_node_data.get("transitions", [])
-                    if transitions:
-                        force_target = transitions[0]["to_node"]
-                        trigger_result = await fire_transition_tool(current_node_data, force_target, session)
-                        if trigger_result:
-                            tool_result = f"{tool_result}\n\n{trigger_result}" if tool_result else trigger_result
-                        session.move_to_node(force_target)
-                        transitioned = True
+                    logger.info(f"[Stream] Max turns ({max_turns}) exceeded on node {session.current_node} → ending session (__END__)")
+                    session.end()
+                    end_msg = "We have reached the maximum number of attempts for this step. Thank you for your time. Goodbye."
+                    yield {"type": "token", "content": end_msg}
+                    session.add_message("assistant", end_msg)
+                    yield {"type": "done", "response": end_msg,
+                           "current_node_name": "End", "transitioned": True,
+                           "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
+                    return
 
     # Get current node
     current_node = get_node(session, session.current_node)
@@ -2616,8 +2499,8 @@ async def _process_message_stream(session_id: str, user_message: str):
                 end_msg = "This call has ended. Thank you."
                 yield {"type": "token", "content": end_msg}
                 yield {"type": "done", "response": end_msg,
-                    "current_node_name": "End", "transitioned": True,
-                    "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
+                       "current_node_name": "End", "transitioned": True,
+                       "duration_ms": round((time.perf_counter() - start_time) * 1000, 2)}
                 return
             else:
                 session.move_to_node(force_target)
@@ -2632,8 +2515,8 @@ async def _process_message_stream(session_id: str, user_message: str):
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
         yield {"type": "token", "content": response_text}
         yield {"type": "done", "response": response_text,
-            "current_node_name": current_node["name"], "transitioned": transitioned,
-            "duration_ms": duration_ms}
+               "current_node_name": current_node["name"], "transitioned": transitioned,
+               "duration_ms": duration_ms}
     else:
         # LLM streaming
         verification_note = (
@@ -2654,10 +2537,9 @@ async def _process_message_stream(session_id: str, user_message: str):
 
         full_response = []
         try:
-            async with llm_queue.acquire(timeout_sec=timeout_sec):
+            async with llm_queue.acquire():
                 async for token in llm_engine.agenerate_response_stream(
-                    system_prompt, history[-10:], user_message, dynamic_context=dynamic_ctx,
-                    max_tokens=max_tokens, temperature=temperature,
+                    system_prompt, history[-10:], user_message, dynamic_context=dynamic_ctx
                 ):
                     full_response.append(token)
                     yield {"type": "token", "content": token}
@@ -2665,20 +2547,18 @@ async def _process_message_stream(session_id: str, user_message: str):
             logger.error(f"[Stream] LLM failed: {e}")
             if current_node.get("static_message"):
                 fallback = resolve_template(current_node["static_message"], session.variables)
-            elif agent.get("fallback_message"):
-                fallback = resolve_template(agent["fallback_message"], session.variables)
             else:
                 fallback = "I understand. Could you please provide more details?"
             full_response = [fallback]
             yield {"type": "token", "content": fallback}
 
-        response_text = "".join(full_response)
+        response_text = extract_and_store_variables("".join(full_response), session)
         session.add_message("assistant", response_text)
         duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         yield {"type": "done", "response": response_text,
-            "current_node_name": current_node["name"], "transitioned": transitioned,
-            "duration_ms": duration_ms}
+               "current_node_name": current_node["name"], "transitioned": transitioned,
+               "duration_ms": duration_ms}
 
 
 @orchestrator_router.get("/session/{session_id}")
@@ -2730,9 +2610,9 @@ class SubflowCreate(BaseModel):
 def create_subflow(req: SubflowCreate):
     """Create a reusable subflow (package of nodes + edges)."""
     import uuid
-    subflow_id = f"subflow_{uuid.uuid4().hex[:6]}"
+    subflows = load_subflows()
     subflow = {
-        "subflow_id": subflow_id,
+        "subflow_id": f"subflow_{uuid.uuid4().hex[:6]}",
         "name": req.name,
         "description": req.description,
         "nodes": req.nodes,
@@ -2741,27 +2621,6 @@ def create_subflow(req: SubflowCreate):
         "exit_node": req.exit_node,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-
-    if cfg.USE_DB:
-        try:
-            from database import execute_write
-            execute_write(
-                """INSERT INTO subflows (subflow_id, name, description, nodes, entry_node, exit_node)
-                VALUES (%s, %s, %s, %s, %s, %s)""",
-                (
-                    subflow_id,
-                    req.name,
-                    req.description,
-                    _json.dumps(req.nodes),
-                    req.entry_node,
-                    req.exit_node,
-                ),
-            )
-            logger.info(f"[create_subflow] Created in PostgreSQL: {subflow_id}")
-        except Exception as e:
-            logger.warning(f"[create_subflow] DB write failed, falling back to JSON: {e}")
-
-    subflows = load_subflows()
     subflows.append(subflow)
     save_subflows(subflows)
     return subflow
@@ -2786,19 +2645,9 @@ def get_subflow_endpoint(subflow_id: str):
 @subflow_router.delete("/{subflow_id}")
 def delete_subflow(subflow_id: str):
     """Delete a subflow."""
-    deleted_from_db = False
-    if cfg.USE_DB:
-        try:
-            from database import execute_write
-            execute_write("DELETE FROM subflows WHERE subflow_id = %s", (subflow_id,))
-            deleted_from_db = True
-            logger.info(f"[delete_subflow] Deleted from PostgreSQL: {subflow_id}")
-        except Exception as e:
-            logger.warning(f"[delete_subflow] DB delete failed: {e}")
-
     subflows = load_subflows()
-    new_list = [sf for sf in subflows if sf.get("subflow_id") != subflow_id]
-    if not deleted_from_db and len(new_list) == len(subflows):
+    new_list = [sf for sf in subflows if sf["subflow_id"] != subflow_id]
+    if len(new_list) == len(subflows):
         raise HTTPException(status_code=404, detail=f"Subflow not found: {subflow_id}")
     save_subflows(new_list)
     return {"detail": "Subflow deleted", "subflow_id": subflow_id}
