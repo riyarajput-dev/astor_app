@@ -7,41 +7,18 @@ gradio_app.py — Knight Flow Generic UI
   Tab 3: Chat          — Dynamic conversation with flow-based agents
 """
 
+import starlette.status
+
+# Polyfill the missing attribute using the legacy constant
+if not hasattr(starlette.status, "HTTP_422_UNPROCESSABLE_CONTENT"):
+    starlette.status.HTTP_422_UNPROCESSABLE_CONTENT = starlette.status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
 import json
 import httpx
-import os
-
-# Compatibility patch for starlette / gradio version mismatch
-try:
-    import starlette.status
-    if not hasattr(starlette.status, "HTTP_422_UNPROCESSABLE_CONTENT"):
-        starlette.status.HTTP_422_UNPROCESSABLE_CONTENT = getattr(
-            starlette.status, "HTTP_422_UNPROCESSABLE_ENTITY", 422
-        )
-    if not hasattr(starlette.status, "HTTP_422_UNPROCESSABLE_ENTITY"):
-        starlette.status.HTTP_422_UNPROCESSABLE_ENTITY = getattr(
-            starlette.status, "HTTP_422_UNPROCESSABLE_CONTENT", 422
-        )
-except Exception:
-    pass
-
 import gradio as gr
 from config import cfg
-API_BASE = os.getenv("API_BASE", "http://192.168.0.155:1224")
-
-MODEL_CHOICES = [
-    "qwen low",
-    "qwen medium",
-    "qwen high",
-]
-
-STT_VENDOR_CHOICES = ["smallest", "devnagri", "sarvam"]
-TTS_VENDOR_CHOICES = ["smallest", "devnagri", "sarvam"]
-STT_SENSITIVITY_CHOICES = ["low", "normal", "high"]
-TTS_BUFFER_STRATEGY_CHOICES = ["balanced", "low_latency", "quality"]
-LID_METHOD_CHOICES = ["sarvam webapi", "indic", "google"]
-TRANSLATION_PROVIDER_CHOICES = ["sarvam", "nllb"]
-LANGUAGE_CHOICES = ["english", "hindi", "hinglish", "marathi", "tamil", "telugu", "kannada", "gujarati", "bengali", "punjabi"]
+API_BASE = " http://192.168.0.155:1229"
 
 
 # ── Helper ────────────────────────────────────────────────────────────────────
@@ -123,16 +100,14 @@ def upload_kb_files(files):
 def refresh_tools():
     data, err = api("GET", "/api/tools")
     if err:
-        return f"Error: {err}", gr.update(choices=[])
+        return f"Error: {err}"
     tools = data.get("tools", [])
     if not tools:
-        return "No tools registered.", gr.update(choices=[])
+        return "No tools registered."
     lines = []
-    choices = []
     for t in tools:
         mode_badge = " ⚡ `async`" if t.get("x_execution_mode") == "async" else ""
-        type_badge = f" `[{t.get('type', 'api_call')}]`"
-        lines.append(f"**{t['name']}** (`{t['tool_id']}`){type_badge} — {t['method']} {t['endpoint']}{mode_badge}")
+        lines.append(f"**{t['name']}** (`{t['tool_id']}`) — {t['method']} {t['endpoint']}{mode_badge}")
         if t.get("description"):
             lines.append(f"  _{t['description']}_")
         if t.get("x_execution_mode") == "async":
@@ -141,23 +116,10 @@ def refresh_tools():
                 f"on_complete={t.get('x_on_complete', 'conversation')} | "
                 f"meanwhile={t.get('x_meanwhile', 'progress_the_journey')}"
             )
-            if t.get("next_tool"):
-                lines.append(f"  Next Tool: `{t['next_tool']}`")
         if t.get("response_body"):
             lines.append(f"  Maps: {t['response_body']}")
         lines.append("")
-        choices.append((f"{t['name']} ({t['tool_id']})", t["tool_id"]))
-    return "\n".join(lines), gr.update(choices=choices)
-
-
-def delete_tool_api(tool_id):
-    if not tool_id:
-        return "⚠️ Select a tool to delete.", gr.update()
-    _, err = api("DELETE", f"/api/tools/{tool_id}")
-    if err:
-        return f"❌ Error deleting tool: {err}", gr.update()
-    _, dd_update = refresh_tools()
-    return f"🗑️ Tool `{tool_id}` deleted successfully.", dd_update
+    return "\n".join(lines)
 
 
 def toggle_async_fields(execution_mode):
@@ -186,18 +148,18 @@ def apply_content_type(content_type_choice, current_headers):
 
 
 def create_tool(
-    name, description, tool_type, method, endpoint, request_body, headers, response_body,
-    execution_mode, timeout_ms, on_complete, meanwhile, next_tool=None,
+    name, description, method, endpoint, request_body, headers, response_body,
+    execution_mode, timeout_ms, on_complete, meanwhile,
 ):
     if not name or not endpoint:
-        return "⚠️ Name and Endpoint are required.", gr.update()
+        return "Name and Endpoint required."
 
     request_body_dict = {}
     if request_body:
         try:
             request_body_dict = json.loads(request_body)
         except json.JSONDecodeError as e:
-            return f"❌ Error: Request Body is not valid JSON. {e}", gr.update()
+            return f"Error: Request Body is not valid JSON. {e}"
 
     headers_dict = {}
     if headers:
@@ -214,12 +176,12 @@ def create_tool(
         try:
             response_body_dict = json.loads(response_body)
         except json.JSONDecodeError as e:
-            return f"❌ Error: Response Body Template is not valid JSON. {e}", gr.update()
+            return f"Error: Response Body Template is not valid JSON. {e}"
 
     payload = {
         "name": name.strip(),
         "description": description.strip() if description else None,
-        "type": tool_type or "api_call",
+        "type": "api_call",
         "method": method,
         "endpoint": endpoint.strip(),
         "request_body": request_body_dict,
@@ -230,15 +192,11 @@ def create_tool(
         "x_on_complete": on_complete,
         "x_meanwhile": meanwhile,
     }
-    if next_tool and next_tool.strip():
-        payload["next_tool"] = next_tool.strip()
-
     data, err = api("POST", "/api/tools", payload)
     if err:
-        return f"❌ Error: {err}", gr.update()
+        return f"Error: {err}"
     mode_note = " (⚡ async)" if data.get("x_execution_mode") == "async" else ""
-    _, dd_update = refresh_tools()
-    return f"✅ Created: **{data['name']}** (`{data['tool_id']}`){mode_note}", dd_update
+    return f"✅ Created: **{data['name']}** (`{data['tool_id']}`){mode_note}"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -246,7 +204,7 @@ def create_tool(
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _parse_transitions(transitions_text):
-    """Parse transitions from text: to_node_id | condition | kw1, kw2 | on_transition_tool"""
+    """Parse transitions from text: to_node_id | condition | kw1, kw2"""
     transitions = []
     if transitions_text and transitions_text.strip():
         for line in transitions_text.strip().split("\n"):
@@ -258,11 +216,7 @@ def _parse_transitions(transitions_text):
                 to_node = parts[0].strip()
                 condition = parts[1].strip()
                 keywords = [k.strip() for k in parts[2].split(",") if k.strip()] if len(parts) > 2 else []
-                on_tool = parts[3].strip() if len(parts) > 3 and parts[3].strip() else None
-                entry = {"to_node": to_node, "condition": condition, "keywords": keywords}
-                if on_tool:
-                    entry["on_transition_tool"] = on_tool
-                transitions.append(entry)
+                transitions.append({"to_node": to_node, "condition": condition, "keywords": keywords})
     return transitions
 
 
@@ -275,13 +229,11 @@ def render_draft_nodes(draft_state):
         star = " ⭐ **START**" if n.get("_is_start") else ""
         globe = " 🌐 GLOBAL" if n.get("is_global") else ""
         trans_count = len(n.get("transitions", []))
-        speaker = n.get("start_speaker", "agent")
         lines.append(
             f"**{i+1}. {n['name']}** (`{n['node_id']}`){star}{globe}"
-            f" — {n['type']} | Turns: {n.get('max_turns', 3)} | Transitions: {trans_count} | Speaker: {speaker}"
+            f" — {n['type']} | Turns: {n.get('max_turns', 3)} | Transitions: {trans_count}"
         )
-        prompt_preview = (n.get('prompt') or '')[:70]
-        lines.append(f"   _Prompt: {prompt_preview}..._")
+        lines.append(f"   _Prompt: {n['prompt'][:70]}..._")
         lines.append("")
     return "\n".join(lines)
 
@@ -295,8 +247,7 @@ def get_draft_node_choices(draft_state):
 
 
 def add_node_to_draft(n_name, n_type, n_prompt, n_static, n_variables, n_tools,
-                      n_global, n_max_turns, n_transitions, n_validation,
-                      n_start_speaker, draft_state):
+                      n_global, n_max_turns, n_transitions, n_validation, draft_state):
     """Create a node via API and add it to the draft state."""
     if not n_name or not n_prompt:
         return draft_state, "⚠️ Node Name and Prompt are required.", render_draft_nodes(draft_state), get_draft_node_choices(draft_state)
@@ -321,8 +272,9 @@ def add_node_to_draft(n_name, n_type, n_prompt, n_static, n_variables, n_tools,
         "is_global": n_global,
         "max_turns": int(n_max_turns) if n_max_turns else 3,
         "transitions": transitions,
-        "start_speaker": n_start_speaker or "agent",
+
         "validation_spec": validation_spec,
+
     }
 
     data, err = api("POST", "/api/nodes", payload)
@@ -346,53 +298,6 @@ def remove_node_from_draft(node_id_to_remove, draft_state):
     _, err = api("DELETE", f"/api/nodes/{node_id_to_remove}")
     msg = f"🗑️ Removed node `{node_id_to_remove}`." if not err else f"Removed from draft (API error: {err})"
     return new_draft, msg, render_draft_nodes(new_draft), get_draft_node_choices(new_draft)
-
-
-def delete_node_from_agent(agent_id, node_id_to_del, also_delete_node):
-    """
-    Detach a node from an existing agent (and optionally permanently delete it).
-    1. Removes node_id from agent's nodes + global_nodes lists via PUT /api/agents.
-    2. If start_node was this node, reassigns or clears it.
-    3. If also_delete_node is True, calls DELETE /api/nodes/{node_id}.
-    Returns (status_msg, updated node dropdown, updated summary markdown).
-    """
-    if not agent_id:
-        return "⚠️ Select an agent first.", gr.update(), "_(Select an agent first)_"
-    if not node_id_to_del:
-        return "⚠️ Select a node to remove.", gr.update(), "_(Select a node)_"
-
-    # Fetch current agent
-    current, err = api("GET", f"/api/agents/{agent_id}")
-    if err:
-        return f"❌ Error fetching agent: {err}", gr.update(), ""
-
-    nodes = [n for n in current.get("nodes", []) if n != node_id_to_del]
-    global_nodes = [n for n in current.get("global_nodes", []) if n != node_id_to_del]
-
-    payload = {"nodes": nodes, "global_nodes": global_nodes}
-    start_node = current.get("start_node")
-    if start_node == node_id_to_del:
-        new_start = nodes[0] if nodes else None
-        payload["start_node"] = new_start
-
-    _, err = api("PUT", f"/api/agents/{agent_id}", payload)
-    if err:
-        return f"❌ Error updating agent: {err}", gr.update(), ""
-
-    msg = f"✅ Node `{node_id_to_del}` removed from agent."
-    if start_node == node_id_to_del:
-        msg += f" (Start node updated to {payload.get('start_node') or 'None'})"
-
-    if also_delete_node:
-        _, del_err = api("DELETE", f"/api/nodes/{node_id_to_del}")
-        if del_err:
-            msg += f"\n⚠️ Note: Could not permanently delete node from backend: {del_err}"
-        else:
-            msg += " (Node permanently deleted from backend.)"
-
-    # Reload node dropdown and summary
-    node_dd_update, summary = load_agent_nodes_for_update(agent_id)
-    return msg, node_dd_update, summary
 
 
 def set_start_node_in_draft(start_node_id, draft_state):
@@ -419,69 +324,14 @@ def get_kb_docs_choices():
 
 
 def create_agent_with_nodes(a_name, a_mode, a_system_prompt, a_lang, a_personality,
-                             a_tools_str, a_docs, draft_state, start_node_dd,
-                             a_model="qwen low",
-                             a_first_message="", a_fallback_message="", a_label="",
-                             a_temperature=0.7, a_max_output_tokens=60, a_model_timeout_ms=60000,
-                             a_stt_vendor="smallest", a_stt_normalize=True, a_stt_diarize=False,
-                             a_stt_sensitivity="normal", a_stt_keywords="",
-                             a_tts_vendor="smallest", a_tts_gender="female",
-                             a_tts_speed=1.0, a_tts_sample_rate=24000, a_tts_temperature=0.6,
-                             a_tts_buffer="balanced", a_lid_method="sarvam webapi",
-                             a_translation_provider="sarvam", a_is_active=True,
-                             a_default_params="", a_swap_rules=""):
+                             a_tools_str, a_docs, draft_state, start_node_dd):
     """Create the agent using the draft node list."""
     if not a_name or not a_system_prompt:
-        return "⚠️ Agent Name and System Prompt are required.", ""
-
-    parsed_swap = {}
-    if a_swap_rules and a_swap_rules.strip():
-        try:
-            parsed_swap = json.loads(a_swap_rules.strip())
-        except Exception as e:
-            return f"❌ Language Swap Rules is not valid JSON: {e}", ""
-
-    parsed_default_params = None
-    if a_default_params and a_default_params.strip():
-        try:
-            parsed_default_params = json.loads(a_default_params.strip())
-        except Exception:
-            parsed_default_params = a_default_params.strip()
-
-    base_payload = {
-        "name": a_name.strip(),
-        "system_prompt": a_system_prompt.strip(),
-        "language": a_lang or "english",
-        "personality": a_personality.strip() if a_personality else None,
-        "swap_rules": parsed_swap,
-        "default_parameters": parsed_default_params,
-        "doc_ids": a_docs if a_docs else [],
-        "llm_model": a_model or "qwen low",
-        "first_message": a_first_message.strip() if a_first_message else None,
-        "fallback_message": a_fallback_message.strip() if a_fallback_message else None,
-        "label": a_label.strip() if a_label else None,
-        "temperature": float(a_temperature) if a_temperature is not None else 0.7,
-        "max_output_tokens": int(a_max_output_tokens) if a_max_output_tokens else 60,
-        "model_timeout_ms": int(a_model_timeout_ms) if a_model_timeout_ms else 60000,
-        "stt_vendor": a_stt_vendor or "smallest",
-        "stt_normalize_text": bool(a_stt_normalize),
-        "stt_diarize": bool(a_stt_diarize),
-        "stt_sensitivity": a_stt_sensitivity or "normal",
-        "stt_keywords": a_stt_keywords or "",
-        "tts_vendor": a_tts_vendor or "smallest",
-        "tts_voice_gender": a_tts_gender or "female",
-        "tts_speed": float(a_tts_speed) if a_tts_speed is not None else 1.0,
-        "tts_sample_rate": int(a_tts_sample_rate) if a_tts_sample_rate else 24000,
-        "tts_temperature": float(a_tts_temperature) if a_tts_temperature is not None else 0.6,
-        "tts_buffer_strategy": a_tts_buffer or "balanced",
-        "lid_method": a_lid_method or "sarvam webapi",
-        "translation_provider": a_translation_provider or "sarvam",
-        "is_active": bool(a_is_active),
-    }
+        return "⚠️ Agent Name and System Prompt are required."
 
     if a_mode == "flow":
         if not draft_state:
-            return "⚠️ Flow mode requires at least one node. Add nodes below.", ""
+            return "⚠️ Flow mode requires at least one node. Add nodes below."
 
         # Determine start node
         start_node = start_node_dd
@@ -491,24 +341,35 @@ def create_agent_with_nodes(a_name, a_mode, a_system_prompt, a_lang, a_personali
 
         all_node_ids = [n["node_id"] for n in draft_state]
         global_node_ids = [n["node_id"] for n in draft_state if n.get("is_global")]
+        regular_node_ids = [n["node_id"] for n in draft_state if not n.get("is_global")]
 
         payload = {
-            **base_payload,
+            "name": a_name.strip(),
             "mode": "flow",
+            "system_prompt": a_system_prompt.strip(),
             "start_node": start_node,
             "nodes": all_node_ids,
             "global_nodes": global_node_ids,
             "tools": [],
+            "language": a_lang or "english",
+            "personality": a_personality.strip() if a_personality else None,
+            "swap_rules": {},
+            "doc_ids": a_docs if a_docs else [],
         }
     else:
         # single_prompt mode
         payload = {
-            **base_payload,
+            "name": a_name.strip(),
             "mode": "single_prompt",
+            "system_prompt": a_system_prompt.strip(),
             "start_node": None,
             "nodes": [],
             "global_nodes": [],
             "tools": [t.strip() for t in a_tools_str.split(",") if t.strip()] if a_tools_str else [],
+            "language": a_lang or "english",
+            "personality": a_personality.strip() if a_personality else None,
+            "swap_rules": {},
+            "doc_ids": a_docs if a_docs else [],
         }
 
     data, err = api("POST", "/api/agents", payload)
@@ -575,45 +436,16 @@ def get_update_agent_choices():
 def load_agent_for_update(agent_id):
     """Load agent data into form fields for editing."""
     if not agent_id:
-        return ("", "flow", "", "english", "", "", "", [], "qwen low",
-                "", "", "", 0.7, 60, 60000,
-                "smallest", True, False, "normal", "",
-                "smallest", "female", 1.0, 24000, 0.6, "balanced",
-                "sarvam webapi", "sarvam", True, "", "",
-                "_(Select an agent to load its details)_")
+        return ("", "flow", "", "english", "", "", "", [], "_(Select an agent to load its details)_")
 
     data, err = api("GET", f"/api/agents/{agent_id}")
     if err:
-        return ("", "flow", "", "english", "", "", "", [], "qwen low",
-                "", "", "", 0.7, 60, 60000,
-                "smallest", True, False, "normal", "",
-                "smallest", "female", 1.0, 24000, 0.6, "balanced",
-                "sarvam webapi", "sarvam", True, "", "",
-                f"❌ Error loading agent: {err}")
+        return ("", "flow", "", "english", "", "", "", [], f" Error loading agent: {err}")
 
     # Format nodes list for display
     nodes_display = ", ".join(data.get("nodes", []))
     global_nodes_display = ", ".join(data.get("global_nodes", []))
     tools_display = ", ".join(data.get("tools", []))
-    raw_model = data.get("llm_model") or (data.get("pipeline_config") or {}).get("llm_model") or "qwen low"
-    agent_model = raw_model.lower() if isinstance(raw_model, str) and raw_model.lower() in MODEL_CHOICES else "qwen low"
-
-    # Pipeline config fields
-    pc = data.get("pipeline_config") or {}
-    stt_vendor = data.get("stt_vendor") or pc.get("stt_vendor") or "smallest"
-    tts_vendor = data.get("tts_vendor") or pc.get("tts_vendor") or "smallest"
-
-    def_params = data.get("default_parameters") or ""
-    if isinstance(def_params, (dict, list)):
-        def_params_str = json.dumps(def_params, indent=2, ensure_ascii=False)
-    else:
-        def_params_str = str(def_params) if def_params else ""
-
-    swap_rules = data.get("swap_rules") or {}
-    if isinstance(swap_rules, (dict, list)):
-        swap_rules_str = json.dumps(swap_rules, indent=2, ensure_ascii=False)
-    else:
-        swap_rules_str = str(swap_rules) if swap_rules else ""
 
     status = f"✅ Loaded: **{data['name']}** (`{agent_id}`) — ready to edit"
 
@@ -626,44 +458,12 @@ def load_agent_for_update(agent_id):
         tools_display,
         data.get("start_node", "") or "",
         data.get("doc_ids", []),
-        agent_model,
-        # New fields
-        data.get("first_message", "") or "",
-        data.get("fallback_message", "") or "",
-        data.get("label", "") or "",
-        float(data.get("temperature") or pc.get("temperature") or 0.7),
-        int(data.get("max_output_tokens") or pc.get("max_output_tokens") or 60),
-        int(data.get("model_timeout_ms") or pc.get("model_timeout_ms") or 60000),
-        stt_vendor,
-        bool(data.get("stt_normalize_text") if data.get("stt_normalize_text") is not None else pc.get("stt_normalize_text", True)),
-        bool(data.get("stt_diarize") if data.get("stt_diarize") is not None else pc.get("stt_diarize", False)),
-        data.get("stt_sensitivity") or pc.get("stt_sensitivity") or "normal",
-        data.get("stt_keywords") or pc.get("stt_keywords") or "",
-        tts_vendor,
-        data.get("tts_voice_gender") or pc.get("tts_voice_gender") or "female",
-        float(data.get("tts_speed") or pc.get("tts_speed") or 1.0),
-        int(data.get("tts_sample_rate") or pc.get("tts_sample_rate") or 24000),
-        float(data.get("tts_temperature") or pc.get("tts_temperature") or 0.6),
-        data.get("tts_buffer_strategy") or pc.get("tts_buffer_strategy") or "balanced",
-        data.get("lid_method") or pc.get("lid_method") or "sarvam webapi",
-        data.get("translation_provider") or pc.get("translation_provider") or "sarvam",
-        bool(data.get("is_active", True)),
-        def_params_str,
-        swap_rules_str,
         status,
     )
 
 
 def save_agent_update(agent_id, u_name, u_mode, u_system_prompt, u_lang,
-                      u_personality, u_tools_str, u_start_node, u_docs, u_model=None,
-                      u_first_message=None, u_fallback_message=None, u_label=None,
-                      u_temperature=None, u_max_output_tokens=None, u_model_timeout_ms=None,
-                      u_stt_vendor=None, u_stt_normalize=None, u_stt_diarize=None,
-                      u_stt_sensitivity=None, u_stt_keywords=None,
-                      u_tts_vendor=None, u_tts_gender=None,
-                      u_tts_speed=None, u_tts_sample_rate=None, u_tts_temperature=None,
-                      u_tts_buffer=None, u_lid_method=None, u_translation_provider=None,
-                      u_is_active=None, u_default_params=None, u_swap_rules=None):
+                      u_personality, u_tools_str, u_start_node, u_docs):
     """
     Save partial update — only send fields that the user actually changed.
     Compares current form values with what's stored in the DB and sends only diffs.
@@ -674,28 +474,26 @@ def save_agent_update(agent_id, u_name, u_mode, u_system_prompt, u_lang,
     # Fetch current agent data from DB for comparison
     current, err = api("GET", f"/api/agents/{agent_id}")
     if err:
-        return f"❌ Error fetching agent: {err}"
-
-    pc = current.get("pipeline_config") or {}
+        return f" Error fetching agent: {err}"
 
     # Build payload with ONLY changed fields
     payload = {}
 
-    if u_name and u_name.strip() and u_name.strip() != current.get("name", ""):
+    if u_name.strip() and u_name.strip() != current.get("name", ""):
         payload["name"] = u_name.strip()
 
     if u_mode and u_mode != current.get("mode", "flow"):
         payload["mode"] = u_mode
 
-    if u_system_prompt and u_system_prompt.strip() and u_system_prompt.strip() != current.get("system_prompt", ""):
+    if u_system_prompt.strip() and u_system_prompt.strip() != current.get("system_prompt", ""):
         payload["system_prompt"] = u_system_prompt.strip()
 
     if u_lang and u_lang != current.get("language", "english"):
         payload["language"] = u_lang
 
     current_personality = current.get("personality") or ""
-    if (u_personality or "").strip() != current_personality:
-        payload["personality"] = u_personality.strip() if (u_personality or "").strip() else None
+    if u_personality.strip() != current_personality:
+        payload["personality"] = u_personality.strip() if u_personality.strip() else None
 
     # Tools comparison
     new_tools = [t.strip() for t in u_tools_str.split(",") if t.strip()] if u_tools_str else []
@@ -705,119 +503,15 @@ def save_agent_update(agent_id, u_name, u_mode, u_system_prompt, u_lang,
 
     # Start node comparison
     current_start = current.get("start_node") or ""
-    if (u_start_node or "").strip() != current_start:
-        payload["start_node"] = (u_start_node or "").strip() if (u_start_node or "").strip() else None
+    if u_start_node.strip() != current_start:
+        payload["start_node"] = u_start_node.strip() if u_start_node.strip() else None
 
     # Docs comparison
     current_docs = current.get("doc_ids", [])
     if (u_docs or []) != current_docs:
         payload["doc_ids"] = u_docs or []
 
-    # Model comparison
-    current_model = current.get("llm_model") or pc.get("llm_model") or "qwen low"
-    if u_model and u_model != current_model:
-        payload["llm_model"] = u_model
 
-    # first_message
-    current_fm = current.get("first_message") or ""
-    new_fm = (u_first_message or "").strip()
-    if new_fm != current_fm:
-        payload["first_message"] = new_fm if new_fm else None
-
-    # fallback_message
-    current_fb = current.get("fallback_message") or ""
-    new_fb = (u_fallback_message or "").strip()
-    if new_fb != current_fb:
-        payload["fallback_message"] = new_fb if new_fb else None
-
-    # label
-    current_label = current.get("label") or ""
-    new_label = (u_label or "").strip()
-    if new_label != current_label:
-        payload["label"] = new_label if new_label else None
-
-    # temperature
-    if u_temperature is not None:
-        cur_temp = float(current.get("temperature") or pc.get("temperature") or 0.7)
-        if abs(float(u_temperature) - cur_temp) > 0.001:
-            payload["temperature"] = float(u_temperature)
-
-    # max_output_tokens
-    if u_max_output_tokens is not None:
-        cur_mox = int(current.get("max_output_tokens") or pc.get("max_output_tokens") or 60)
-        if int(u_max_output_tokens) != cur_mox:
-            payload["max_output_tokens"] = int(u_max_output_tokens)
-
-    # model_timeout_ms
-    if u_model_timeout_ms is not None:
-        cur_mto = int(current.get("model_timeout_ms") or pc.get("model_timeout_ms") or 60000)
-        if int(u_model_timeout_ms) != cur_mto:
-            payload["model_timeout_ms"] = int(u_model_timeout_ms)
-
-    # STT fields
-    for field, cur_key, new_val in [
-        ("stt_vendor", "stt_vendor", u_stt_vendor),
-        ("stt_sensitivity", "stt_sensitivity", u_stt_sensitivity),
-        ("stt_keywords", "stt_keywords", u_stt_keywords),
-        ("tts_vendor", "tts_vendor", u_tts_vendor),
-        ("tts_voice_gender", "tts_voice_gender", u_tts_gender),
-        ("tts_buffer_strategy", "tts_buffer_strategy", u_tts_buffer),
-        ("lid_method", "lid_method", u_lid_method),
-        ("translation_provider", "translation_provider", u_translation_provider),
-    ]:
-        cur = current.get(cur_key) or pc.get(cur_key) or ""
-        if new_val and new_val != cur:
-            payload[field] = new_val
-
-    if u_stt_normalize is not None:
-        cur_sn = bool(current.get("stt_normalize_text") if current.get("stt_normalize_text") is not None else pc.get("stt_normalize_text", True))
-        if bool(u_stt_normalize) != cur_sn:
-            payload["stt_normalize_text"] = bool(u_stt_normalize)
-
-    if u_stt_diarize is not None:
-        cur_sd = bool(current.get("stt_diarize") if current.get("stt_diarize") is not None else pc.get("stt_diarize", False))
-        if bool(u_stt_diarize) != cur_sd:
-            payload["stt_diarize"] = bool(u_stt_diarize)
-
-    if u_tts_speed is not None:
-        cur_ts = float(current.get("tts_speed") or pc.get("tts_speed") or 1.0)
-        if abs(float(u_tts_speed) - cur_ts) > 0.001:
-            payload["tts_speed"] = float(u_tts_speed)
-
-    if u_tts_sample_rate is not None:
-        cur_tsr = int(current.get("tts_sample_rate") or pc.get("tts_sample_rate") or 24000)
-        if int(u_tts_sample_rate) != cur_tsr:
-            payload["tts_sample_rate"] = int(u_tts_sample_rate)
-
-    if u_tts_temperature is not None:
-        cur_tt = float(current.get("tts_temperature") or pc.get("tts_temperature") or 0.6)
-        if abs(float(u_tts_temperature) - cur_tt) > 0.001:
-            payload["tts_temperature"] = float(u_tts_temperature)
-
-    if u_is_active is not None:
-        if bool(u_is_active) != bool(current.get("is_active", True)):
-            payload["is_active"] = bool(u_is_active)
-
-    # default_parameters
-    if u_default_params is not None:
-        new_dp = u_default_params.strip()
-        cur_dp = current.get("default_parameters") or ""
-        if isinstance(cur_dp, (dict, list)):
-            cur_dp = json.dumps(cur_dp, ensure_ascii=False)
-        if new_dp != str(cur_dp).strip():
-            try:
-                payload["default_parameters"] = json.loads(new_dp) if new_dp else None
-            except Exception:
-                payload["default_parameters"] = new_dp if new_dp else None
-
-    # swap_rules
-    if u_swap_rules is not None:
-        try:
-            parsed_sr = json.loads(u_swap_rules.strip()) if u_swap_rules.strip() else {}
-        except Exception:
-            parsed_sr = {}
-        if parsed_sr != (current.get("swap_rules") or {}):
-            payload["swap_rules"] = parsed_sr
 
     if not payload:
         return "ℹ️ No changes detected — nothing to update."
@@ -825,7 +519,7 @@ def save_agent_update(agent_id, u_name, u_mode, u_system_prompt, u_lang,
     # Send only the changed fields
     data, err = api("PUT", f"/api/agents/{agent_id}", payload)
     if err:
-        return f"❌ Error updating: {err}"
+        return f" Error updating: {err}"
 
     changed_fields = ", ".join(payload.keys())
     return f"✅ Updated **{data['name']}** — changed: {changed_fields}"
@@ -866,24 +560,22 @@ def load_agent_nodes_for_update(agent_id):
 def load_node_for_update(node_id):
     """Load a single node's data into the node edit form."""
     if not node_id:
-        return ("", "conversation", "", "", "", "", False, 3, "", "", "agent", "_(Select a node)_")
+        return ("", "conversation", "", "", "", "", False, 3, "", "", "_(Select a node)_")
 
     data, err = api("GET", f"/api/nodes/{node_id}")
     if err:
-        return ("", "conversation", "", "", "", "", False, 3, "", "", "agent", f"❌ Error: {err}")
+        return ("", "conversation", "", "", "", "", False, 3, "", "", f" Error: {err}")
 
     variables_str = ", ".join(data.get("variables_needed", []))
     tools_str = ", ".join(data.get("tools", []))
 
-    # Format transitions back to editable text — now includes on_transition_tool
+    # Format transitions back to editable text
     trans_lines = []
     for t in data.get("transitions", []):
         kw_str = ", ".join(t.get("keywords", []))
         line = f"{t.get('to_node', '')} | {t.get('condition', '')}"
         if kw_str:
             line += f" | {kw_str}"
-        if t.get("on_transition_tool"):
-            line += f" | {t['on_transition_tool']}"
         trans_lines.append(line)
     transitions_str = "\n".join(trans_lines)
 
@@ -910,14 +602,13 @@ def load_node_for_update(node_id):
         data.get("max_turns", 3),
         transitions_str,
         raw_val_rule,
-        data.get("start_speaker", "agent"),
         status,
     )
 
 
 def save_node_update(node_id, un_name, un_type, un_prompt, un_static,
                      un_variables, un_tools, un_global, un_max_turns, un_transitions,
-                     un_validation, un_start_speaker=None):
+                     un_validation):
     """Save partial node update — only send fields that changed."""
     if not node_id:
         return "⚠️ Select a node first."
@@ -925,22 +616,22 @@ def save_node_update(node_id, un_name, un_type, un_prompt, un_static,
     # Fetch current node from DB
     current, err = api("GET", f"/api/nodes/{node_id}")
     if err:
-        return f"❌ Error fetching node: {err}"
+        return f" Error fetching node: {err}"
 
     payload = {}
 
-    if un_name and un_name.strip() and un_name.strip() != current.get("name", ""):
+    if un_name.strip() and un_name.strip() != current.get("name", ""):
         payload["name"] = un_name.strip()
 
     if un_type and un_type != current.get("type", "conversation"):
         payload["type"] = un_type
 
-    if un_prompt and un_prompt.strip() and un_prompt.strip() != current.get("prompt", ""):
+    if un_prompt.strip() and un_prompt.strip() != current.get("prompt", ""):
         payload["prompt"] = un_prompt.strip()
 
     current_static = current.get("static_message") or ""
-    if (un_static or "").strip() != current_static:
-        payload["static_message"] = (un_static or "").strip() if (un_static or "").strip() else None
+    if un_static.strip() != current_static:
+        payload["static_message"] = un_static.strip() if un_static.strip() else None
 
     new_vars = [v.strip() for v in un_variables.split(",") if v.strip()] if un_variables else []
     if new_vars != current.get("variables_needed", []):
@@ -959,10 +650,6 @@ def save_node_update(node_id, un_name, un_type, un_prompt, un_static,
     new_transitions = _parse_transitions(un_transitions)
     if new_transitions != current.get("transitions", []):
         payload["transitions"] = new_transitions
-
-    # start_speaker
-    if un_start_speaker and un_start_speaker != current.get("start_speaker", "agent"):
-        payload["start_speaker"] = un_start_speaker
 
     curr_v_spec = current.get("validation_spec")
     if isinstance(curr_v_spec, str):
@@ -990,7 +677,7 @@ def save_node_update(node_id, un_name, un_type, un_prompt, un_static,
 
     data, err = api("PUT", f"/api/nodes/{node_id}", payload)
     if err:
-        return f"❌ Error updating node: {err}"
+        return f" Error updating node: {err}"
 
     changed_fields = ", ".join(payload.keys())
     return f"✅ Updated node **{data['name']}** — changed: {changed_fields}"
@@ -1033,7 +720,6 @@ def add_new_node_to_agent(
     agent_id,
     an_name, an_type, an_prompt, an_static, an_variables,
     an_tools, an_global, an_max_turns, an_transitions, an_validation,
-    an_start_speaker="agent",
 ):
     """
     Option 1 — Create a brand-new node via POST /api/nodes,
@@ -1064,13 +750,14 @@ def add_new_node_to_agent(
         "is_global": an_global,
         "max_turns": int(an_max_turns) if an_max_turns else 3,
         "transitions": transitions,
-        "start_speaker": an_start_speaker or "agent",
+
         "validation_spec": validation_spec,
+
     }
 
     node_data, err = api("POST", "/api/nodes", payload)
     if err:
-        return f"❌ Error creating node: {err}", gr.update()
+        return f" Error creating node: {err}", gr.update()
 
     new_node_id = node_data["node_id"]
     _, attach_err = _attach_node_to_agent(agent_id, new_node_id, an_global)
@@ -1293,26 +980,20 @@ with gr.Blocks(title="Knight Flow Generic") as app:
 
         # ── TAB 1: Tool Registry ─────────────────────────────────────────────
         with gr.Tab("🔧 Tool Registry"):
-            gr.Markdown("### Register & Manage APIs / Tools")
+            gr.Markdown("### Register APIs / Tools")
+            tool_status = gr.Textbox(label="Status", interactive=False)
+            tool_list = gr.Markdown("Click Refresh...")
 
-            # ── Existing Tools & Deletion ─────────────────────────────────────
-            with gr.Accordion("📋 Existing Tools (View & Delete)", open=False):
-                tool_list = gr.Markdown("Click Refresh...")
-                tool_delete_select = gr.Dropdown(label="Select Tool to Delete", choices=[])
-                with gr.Row():
-                    tool_refresh_btn = gr.Button("🔄 Refresh Tools", variant="secondary")
-                    tool_delete_btn = gr.Button("🗑️ Delete Selected Tool", variant="stop")
-                tool_delete_status = gr.Textbox(label="Tool Delete Status", interactive=False)
+            tool_refresh_btn = gr.Button("🔄 Refresh Tools", variant="secondary")
 
             gr.Markdown("---")
-            gr.Markdown("### ✨ Register New Tool")
+            gr.Markdown("### New Tool")
             with gr.Row():
                 with gr.Column():
-                    t_name = gr.Textbox(label="Name *", placeholder="CBS Lookup")
+                    t_name = gr.Textbox(label="Name", placeholder="CBS Lookup")
                     t_desc = gr.Textbox(label="Description", placeholder="Fetch customer data")
-                    t_type = gr.Dropdown(label="Tool Type", choices=["api_call", "webhook", "internal"], value="api_call", info="api_call = HTTP API | webhook = event callback | internal = local function")
                     t_method = gr.Dropdown(label="Method", choices=["GET", "POST", "PUT", "DELETE"], value="GET")
-                    t_endpoint = gr.Textbox(label="Endpoint *", placeholder="/api/cbs/summary/{mobile}")
+                    t_endpoint = gr.Textbox(label="Endpoint", placeholder="/api/cbs/summary/{mobile}")
                 with gr.Column():
                     t_content_type = gr.Radio(
                         label="Content Type (quick-select)",
@@ -1345,7 +1026,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                     )
                     t_mapping = gr.Textbox(label="Response Body Template (JSON)", lines=4, placeholder='{"customer": {"name": "{CustomerName}"}, "loans": [{"emi": "{EMIAmount}"}]}')
 
-            gr.Markdown("#### ⚡ Execution & Async Flow")
+            gr.Markdown("#### ⚡ Execution")
             with gr.Row():
                 t_exec_mode = gr.Dropdown(
                     label="Execution Mode",
@@ -1361,11 +1042,6 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                         value="conversation",
                         info="What the agent should do once the real result arrives"
                     )
-                    t_next_tool = gr.Textbox(
-                        label="Next Tool ID (optional)",
-                        placeholder="e.g. send_sms (only used when On Complete is next_tool_call)",
-                        info="Chained tool triggered automatically once this async call finishes."
-                    )
                     t_meanwhile = gr.Dropdown(
                         label="Meanwhile",
                         choices=["progress_the_journey", "small_talk"],
@@ -1373,8 +1049,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                         info="What the agent does while the job runs — prefer progress_the_journey when there's a genuinely useful next step"
                     )
 
-            tool_create_btn = gr.Button("➕ Register Tool", variant="primary", size="lg")
-            tool_status = gr.Textbox(label="Creation Status", interactive=False)
+            tool_create_btn = gr.Button("➕ Register Tool", variant="primary")
 
         # ── TAB 3: AGENT BUILDER (with inline Node Workflow) ─────────────────
         with gr.Tab("🤖 Agent Builder"):
@@ -1404,18 +1079,10 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                     )
                     a_lang = gr.Dropdown(
                         label="Language",
-                        choices=LANGUAGE_CHOICES,
+                        choices=["english", "hindi", "hinglish"],
                         value="english"
                     )
                     a_personality = gr.Textbox(label="Personality", placeholder="professional, empathetic")
-                    a_label = gr.Textbox(label="Label / Category", placeholder="support, collections, sales")
-                    a_model = gr.Dropdown(
-                        label="LLM Model",
-                        choices=MODEL_CHOICES,
-                        value="qwen low",
-                        info="Select LLM model for this agent"
-                    )
-                    a_is_active = gr.Checkbox(label="✅ Agent Active", value=True, info="Inactive agents cannot be called")
                     with gr.Row():
                         a_docs = gr.Dropdown(
                             label="Knowledge Base Documents",
@@ -1429,65 +1096,8 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                 with gr.Column(scale=2):
                     a_prompt = gr.Textbox(
                         label="System Prompt *",
-                        lines=5,
+                        lines=6,
                         placeholder="For flow mode: brief base prompt (e.g. 'You are a helpful collection agent...')\nFor single_prompt mode: full agent behavior here."
-                    )
-                    a_first_message = gr.Textbox(
-                        label="Greeting / First Message",
-                        lines=2,
-                        placeholder="Hello! I'm calling from Knight Fintech regarding your account. Am I speaking with {CustomerName}?",
-                        info="Opening message the agent says when the call starts. Leave blank to let the LLM generate it."
-                    )
-                    a_fallback_message = gr.Textbox(
-                        label="Fallback Message",
-                        lines=2,
-                        placeholder="I'm sorry, I didn't quite understand that. Could you please repeat?",
-                        info="Message spoken when the agent cannot understand or process a user response."
-                    )
-
-            gr.Markdown("#### ⚙️ LLM Parameters")
-            with gr.Row():
-                a_temperature = gr.Slider(label="Temperature", minimum=0.0, maximum=2.0, value=0.7, step=0.05, info="Controls response creativity. Lower = more deterministic.")
-                a_max_output_tokens = gr.Number(label="Max Output Tokens", value=60, precision=0, info="Maximum tokens per LLM response turn.")
-                a_model_timeout_ms = gr.Number(label="Model Timeout (ms)", value=60000, precision=0, info="LLM inference timeout in milliseconds.")
-
-            with gr.Accordion("🎙️ STT / TTS / Pipeline Settings", open=False):
-                gr.Markdown("##### 🎤 Speech-to-Text (STT)")
-                with gr.Row():
-                    a_stt_vendor = gr.Dropdown(label="STT Vendor", choices=STT_VENDOR_CHOICES, value="smallest")
-                    a_stt_sensitivity = gr.Dropdown(label="VAD Sensitivity", choices=STT_SENSITIVITY_CHOICES, value="normal", info="Voice Activity Detection sensitivity")
-                    a_stt_normalize = gr.Checkbox(label="Normalize Text (ITN)", value=True, info="Convert spoken numbers/dates to written form")
-                    a_stt_diarize = gr.Checkbox(label="Speaker Diarization", value=False, info="Separate speakers in audio")
-                a_stt_keywords = gr.Textbox(label="STT Keywords (comma-separated)", placeholder="EMI, payment, PTP, loan", info="Boost recognition of these domain-specific words")
-
-                gr.Markdown("##### 🔊 Text-to-Speech (TTS)")
-                with gr.Row():
-                    a_tts_vendor = gr.Dropdown(label="TTS Vendor", choices=TTS_VENDOR_CHOICES, value="smallest")
-                    a_tts_gender = gr.Dropdown(label="Voice Gender", choices=["female", "male"], value="female")
-                    a_tts_buffer = gr.Dropdown(label="Buffer Strategy", choices=TTS_BUFFER_STRATEGY_CHOICES, value="balanced", info="balanced = default | low_latency = faster | quality = best audio")
-                with gr.Row():
-                    a_tts_speed = gr.Slider(label="Speed", minimum=0.5, maximum=2.0, value=1.0, step=0.05)
-                    a_tts_sample_rate = gr.Number(label="Sample Rate (Hz)", value=24000, precision=0)
-                    a_tts_temperature = gr.Slider(label="TTS Temperature", minimum=0.0, maximum=1.0, value=0.6, step=0.05, info="Randomness of TTS voice")
-
-                gr.Markdown("##### 🌐 Language & Translation")
-                with gr.Row():
-                    a_lid_method = gr.Dropdown(label="LID Method", choices=LID_METHOD_CHOICES, value="sarvam webapi", info="Language Identification provider")
-                    a_translation_provider = gr.Dropdown(label="Translation Provider", choices=TRANSLATION_PROVIDER_CHOICES, value="sarvam")
-
-            with gr.Accordion("🔀 Advanced: Default Parameters & Language Swap Rules", open=False):
-                with gr.Row():
-                    a_default_params = gr.Textbox(
-                        label="Default Parameters (JSON)",
-                        lines=3,
-                        placeholder='{\n  "CustomerName": "Valued Customer",\n  "DueDate": "2026-12-01"\n}',
-                        info="Default template variable values when not available from customer profile"
-                    )
-                    a_swap_rules = gr.Textbox(
-                        label="Language Swap Rules (JSON)",
-                        lines=3,
-                        placeholder='{\n  "Hindi": "agent_hindi_01",\n  "Marathi": "agent_marathi_01"\n}',
-                        info="Map language to target agent_id for dynamic routing"
                     )
 
             # ── single_prompt tools (only visible in single_prompt mode) ──────
@@ -1549,14 +1159,8 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                                 choices=["conversation", "function", "subagent"],
                                 value="conversation"
                             )
-                            n_start_speaker = gr.Dropdown(
-                                label="Start Speaker",
-                                choices=["agent", "user"],
-                                value="agent",
-                                info="Who speaks first in this node — 'agent' (bot speaks first) or 'user' (waits for user)"
-                            )
                             n_global = gr.Checkbox(label="🌐 Global Node (reachable from any point)", value=False)
-                            n_max_turns = gr.Number(label="Max Turns", value=3, precision=0)
+                            n_max_turns = gr.Number(label="Max Turns", value=3)
                             n_variables = gr.Textbox(
                                 label="Variables Needed (comma-separated)",
                                 placeholder="CustomerName, EMIAmount"
@@ -1583,10 +1187,10 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                                 info="Automatically compiled to deterministic validation rules to ensure 100% input accuracy."
                             )
                             n_transitions = gr.Textbox(
-                                label="Transitions (one per line: to_node_id | condition | kw1, kw2 | on_transition_tool)",
+                                label="Transitions (one per line: to_node_id | condition | kw1, kw2)",
                                 lines=4,
-                                placeholder="node_abc123 | Customer confirms identity | yes, speaking, haan\nnode_def456 | Wrong number | wrong number, galat\nnode_xyz | Payment agreed | yes, pay | send_sms",
-                                info="Format: to_node | condition | keywords (optional) | on_transition_tool (optional tool_id fired on this transition)"
+                                placeholder="node_abc123 | Customer confirms identity | yes, speaking, haan\nnode_def456 | Wrong number | wrong number, galat",
+                                info="Use the node_id shown in draft above after adding the target node first."
                             )
 
                     add_node_btn = gr.Button("➕ Add Node to Agent", variant="primary")
@@ -1636,18 +1240,10 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                         )
                         u_lang = gr.Dropdown(
                             label="Language",
-                            choices=LANGUAGE_CHOICES,
+                            choices=["english", "hindi", "hinglish"],
                             value="english",
                         )
                         u_personality = gr.Textbox(label="Personality", placeholder="professional, empathetic")
-                        u_label = gr.Textbox(label="Label / Category", placeholder="support, collections")
-                        u_model = gr.Dropdown(
-                            label="LLM Model",
-                            choices=MODEL_CHOICES,
-                            value="qwen low",
-                            info="Select LLM model"
-                        )
-                        u_is_active = gr.Checkbox(label="✅ Agent Active", value=True)
                         u_tools_str = gr.Textbox(
                             label="Tool IDs (comma-separated)",
                             placeholder="cbs_lookup, create_ptp"
@@ -1667,61 +1263,8 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                     with gr.Column(scale=2):
                         u_system_prompt = gr.Textbox(
                             label="System Prompt",
-                            lines=5,
+                            lines=8,
                             placeholder="Edit system prompt here..."
-                        )
-                        u_first_message = gr.Textbox(
-                            label="Greeting / First Message",
-                            lines=2,
-                            placeholder="Hello! I'm calling from Knight Fintech..."
-                        )
-                        u_fallback_message = gr.Textbox(
-                            label="Fallback Message",
-                            lines=2,
-                            placeholder="I'm sorry, I didn't understand. Could you repeat?"
-                        )
-
-                gr.Markdown("#### ⚙️ LLM Parameters")
-                with gr.Row():
-                    u_temperature = gr.Slider(label="Temperature", minimum=0.0, maximum=2.0, value=0.7, step=0.05)
-                    u_max_output_tokens = gr.Number(label="Max Output Tokens", value=60, precision=0)
-                    u_model_timeout_ms = gr.Number(label="Model Timeout (ms)", value=60000, precision=0)
-
-                with gr.Accordion("🎙️ STT / TTS / Pipeline Settings", open=False):
-                    gr.Markdown("##### 🎤 STT")
-                    with gr.Row():
-                        u_stt_vendor = gr.Dropdown(label="STT Vendor", choices=STT_VENDOR_CHOICES, value="smallest")
-                        u_stt_sensitivity = gr.Dropdown(label="VAD Sensitivity", choices=STT_SENSITIVITY_CHOICES, value="normal")
-                        u_stt_normalize = gr.Checkbox(label="Normalize Text (ITN)", value=True)
-                        u_stt_diarize = gr.Checkbox(label="Speaker Diarization", value=False)
-                    u_stt_keywords = gr.Textbox(label="STT Keywords", placeholder="EMI, payment, loan")
-                    gr.Markdown("##### 🔊 TTS")
-                    with gr.Row():
-                        u_tts_vendor = gr.Dropdown(label="TTS Vendor", choices=TTS_VENDOR_CHOICES, value="smallest")
-                        u_tts_gender = gr.Dropdown(label="Voice Gender", choices=["female", "male"], value="female")
-                        u_tts_buffer = gr.Dropdown(label="Buffer Strategy", choices=TTS_BUFFER_STRATEGY_CHOICES, value="balanced")
-                    with gr.Row():
-                        u_tts_speed = gr.Slider(label="Speed", minimum=0.5, maximum=2.0, value=1.0, step=0.05)
-                        u_tts_sample_rate = gr.Number(label="Sample Rate (Hz)", value=24000, precision=0)
-                        u_tts_temperature = gr.Slider(label="TTS Temperature", minimum=0.0, maximum=1.0, value=0.6, step=0.05)
-                    gr.Markdown("##### 🌐 Language & Translation")
-                    with gr.Row():
-                        u_lid_method = gr.Dropdown(label="LID Method", choices=LID_METHOD_CHOICES, value="sarvam webapi")
-                        u_translation_provider = gr.Dropdown(label="Translation Provider", choices=TRANSLATION_PROVIDER_CHOICES, value="sarvam")
-
-                with gr.Accordion("🔀 Advanced: Default Parameters & Language Swap Rules", open=False):
-                    with gr.Row():
-                        u_default_params = gr.Textbox(
-                            label="Default Parameters (JSON)",
-                            lines=3,
-                            placeholder='{\n  "CustomerName": "Valued Customer"\n}',
-                            info="Default template variable values"
-                        )
-                        u_swap_rules = gr.Textbox(
-                            label="Language Swap Rules (JSON)",
-                            lines=3,
-                            placeholder='{\n  "Hindi": "agent_hindi_01"\n}',
-                            info="Language routing rules"
                         )
 
                 update_agent_save_btn = gr.Button("💾 Save Changes (Agent)", variant="primary", size="lg")
@@ -1782,17 +1325,10 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                                 info="Automatically compiled to deterministic validation rules to ensure 100% input accuracy."
                             )
                             an_transitions = gr.Textbox(
-                                label="Transitions (one per line: to_node_id | condition | kw1, kw2 | on_transition_tool)",
+                                label="Transitions (one per line: to_node_id | condition | kw1, kw2)",
                                 lines=4,
-                                placeholder="node_abc123 | Customer confirms identity | yes, speaking\nnode_xyz | Payment agreed | | send_sms",
-                                info="Format: to_node | condition | keywords (optional) | on_transition_tool (optional)"
+                                placeholder="node_abc123 | Customer confirms identity | yes, speaking"
                             )
-                        an_start_speaker = gr.Dropdown(
-                            label="Start Speaker",
-                            choices=["agent", "user"],
-                            value="agent",
-                            info="Who speaks first in this node"
-                        )
 
                     add_new_node_btn = gr.Button("➕ Create & Attach Node", variant="primary")
 
@@ -1829,7 +1365,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                 update_nodes_summary = gr.Markdown("_(Load an agent first)_")
 
                 with gr.Row():
-                    update_node_dd = gr.Dropdown(label="Select Node to Edit / Delete", choices=[], scale=3)
+                    update_node_dd = gr.Dropdown(label="Select Node to Edit", choices=[], scale=3)
                     update_node_load_btn = gr.Button("📥 Load Node", variant="primary", scale=1)
 
                 update_node_status = gr.Markdown("_(Select a node)_")
@@ -1842,14 +1378,8 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                             choices=["conversation", "function", "subagent"],
                             value="conversation"
                         )
-                        un_start_speaker = gr.Dropdown(
-                            label="Start Speaker",
-                            choices=["agent", "user"],
-                            value="agent",
-                            info="Who speaks first — 'agent' (bot speaks first) or 'user'"
-                        )
                         un_global = gr.Checkbox(label="🌐 Global Node", value=False)
-                        un_max_turns = gr.Number(label="Max Turns", value=3, precision=0)
+                        un_max_turns = gr.Number(label="Max Turns", value=3)
                         un_variables = gr.Textbox(
                             label="Variables Needed (comma-separated)",
                             placeholder="CustomerName, EMIAmount"
@@ -1876,25 +1406,13 @@ with gr.Blocks(title="Knight Flow Generic") as app:
                             info="Automatically compiled to deterministic validation rules to ensure 100% input accuracy."
                         )
                         un_transitions = gr.Textbox(
-                            label="Transitions (one per line: to_node_id | condition | kw1, kw2 | on_transition_tool)",
+                            label="Transitions (one per line: to_node_id | condition | kw1, kw2)",
                             lines=4,
-                            placeholder="node_abc123 | Customer confirms | yes, haan\nnode_xyz | Payment agreed | | send_sms",
-                            info="Format: to_node | condition | keywords (optional) | on_transition_tool (optional)"
+                            placeholder="node_abc123 | Customer confirms | yes, haan"
                         )
 
                 update_node_save_btn = gr.Button("💾 Save Changes (Node)", variant="primary")
                 update_node_save_status = gr.Textbox(label="Node Update Status", interactive=False)
-
-                gr.Markdown("---")
-                gr.Markdown("#### 🗑️ Delete Node from This Agent")
-                gr.Markdown("Select a node from the dropdown above, then click delete to detach (and optionally permanently remove) it.")
-                with gr.Row():
-                    del_node_also_delete = gr.Checkbox(
-                        label="Also permanently delete node from backend (not just detach)",
-                        value=False
-                    )
-                    del_node_btn = gr.Button("🗑️ Delete / Detach Selected Node", variant="stop", scale=1)
-                del_node_status = gr.Textbox(label="Delete Status", interactive=False)
 
         # ── TAB 4: Knowledge Base ─────────────────────────────────────────────
         with gr.Tab("📚 Knowledge Base"):
@@ -1952,8 +1470,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
     # ══════════════════════════════════════════════════════════════════════════
 
     # Tab 1 — Tool Registry
-    tool_refresh_btn.click(fn=refresh_tools, outputs=[tool_list, tool_delete_select])
-    tool_delete_btn.click(fn=delete_tool_api, inputs=[tool_delete_select], outputs=[tool_delete_status, tool_delete_select])
+    tool_refresh_btn.click(fn=refresh_tools, outputs=[tool_list])
     t_exec_mode.change(fn=toggle_async_fields, inputs=[t_exec_mode], outputs=[async_fields_panel])
     t_content_type.change(
         fn=apply_content_type,
@@ -1963,10 +1480,10 @@ with gr.Blocks(title="Knight Flow Generic") as app:
     tool_create_btn.click(
         fn=create_tool,
         inputs=[
-            t_name, t_desc, t_type, t_method, t_endpoint, t_params, t_headers, t_mapping,
-            t_exec_mode, t_timeout_ms, t_on_complete, t_meanwhile, t_next_tool,
+            t_name, t_desc, t_method, t_endpoint, t_params, t_headers, t_mapping,
+            t_exec_mode, t_timeout_ms, t_on_complete, t_meanwhile,
         ],
-        outputs=[tool_status, tool_delete_select],
+        outputs=[tool_status],
     )
 
     # Tab 3 — Agent Builder: mode toggle
@@ -1981,8 +1498,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
         fn=add_node_to_draft,
         inputs=[
             n_name, n_type, n_prompt, n_static, n_variables, n_tools,
-            n_global, n_max_turns, n_transitions, n_validation,
-            n_start_speaker, draft_state
+            n_global, n_max_turns, n_transitions, n_validation, draft_state
         ],
         outputs=[draft_state, node_draft_status, draft_display, start_node_dd],
     ).then(
@@ -2027,13 +1543,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
 
     agent_create_btn.click(
         fn=create_agent_with_nodes,
-        inputs=[a_name, a_mode, a_prompt, a_lang, a_personality, a_tools_str, a_docs, draft_state, start_node_dd, a_model,
-                a_first_message, a_fallback_message, a_label,
-                a_temperature, a_max_output_tokens, a_model_timeout_ms,
-                a_stt_vendor, a_stt_normalize, a_stt_diarize, a_stt_sensitivity, a_stt_keywords,
-                a_tts_vendor, a_tts_gender, a_tts_speed, a_tts_sample_rate, a_tts_temperature,
-                a_tts_buffer, a_lid_method, a_translation_provider, a_is_active,
-                a_default_params, a_swap_rules],
+        inputs=[a_name, a_mode, a_prompt, a_lang, a_personality, a_tools_str, a_docs, draft_state, start_node_dd],
         outputs=[agent_status, agent_config_json_display],
     )
 
@@ -2053,14 +1563,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
     ).then(
         fn=load_agent_for_update,
         inputs=[update_agent_dd],
-        outputs=[u_name, u_mode, u_system_prompt, u_lang, u_personality, u_tools_str, u_start_node, u_docs, u_model,
-                 u_first_message, u_fallback_message, u_label,
-                 u_temperature, u_max_output_tokens, u_model_timeout_ms,
-                 u_stt_vendor, u_stt_normalize, u_stt_diarize, u_stt_sensitivity, u_stt_keywords,
-                 u_tts_vendor, u_tts_gender, u_tts_speed, u_tts_sample_rate, u_tts_temperature,
-                 u_tts_buffer, u_lid_method, u_translation_provider, u_is_active,
-                 u_default_params, u_swap_rules,
-                 update_agent_status],
+        outputs=[u_name, u_mode, u_system_prompt, u_lang, u_personality, u_tools_str, u_start_node, u_docs, update_agent_status],
     ).then(
         fn=load_agent_nodes_for_update,
         inputs=[update_agent_dd],
@@ -2070,13 +1573,7 @@ with gr.Blocks(title="Knight Flow Generic") as app:
     # Tab 3 — Agent Update: Save agent changes
     update_agent_save_btn.click(
         fn=save_agent_update,
-        inputs=[update_agent_dd, u_name, u_mode, u_system_prompt, u_lang, u_personality, u_tools_str, u_start_node, u_docs, u_model,
-                u_first_message, u_fallback_message, u_label,
-                u_temperature, u_max_output_tokens, u_model_timeout_ms,
-                u_stt_vendor, u_stt_normalize, u_stt_diarize, u_stt_sensitivity, u_stt_keywords,
-                u_tts_vendor, u_tts_gender, u_tts_speed, u_tts_sample_rate, u_tts_temperature,
-                u_tts_buffer, u_lid_method, u_translation_provider, u_is_active,
-                u_default_params, u_swap_rules],
+        inputs=[update_agent_dd, u_name, u_mode, u_system_prompt, u_lang, u_personality, u_tools_str, u_start_node, u_docs],
         outputs=[update_agent_save_status],
     )
 
@@ -2094,7 +1591,6 @@ with gr.Blocks(title="Knight Flow Generic") as app:
             update_agent_dd,
             an_name, an_type, an_prompt, an_static, an_variables,
             an_tools, an_global, an_max_turns, an_transitions, an_validation,
-            an_start_speaker,
         ],
         outputs=[add_node_to_agent_status, update_node_dd],
     )
@@ -2110,21 +1606,14 @@ with gr.Blocks(title="Knight Flow Generic") as app:
     update_node_load_btn.click(
         fn=load_node_for_update,
         inputs=[update_node_dd],
-        outputs=[un_name, un_type, un_prompt, un_static, un_variables, un_tools, un_global, un_max_turns, un_transitions, un_validation, un_start_speaker, update_node_status],
+        outputs=[un_name, un_type, un_prompt, un_static, un_variables, un_tools, un_global, un_max_turns, un_transitions, un_validation, update_node_status],
     )
 
     # Tab 3 — Node Update: Save node changes
     update_node_save_btn.click(
         fn=save_node_update,
-        inputs=[update_node_dd, un_name, un_type, un_prompt, un_static, un_variables, un_tools, un_global, un_max_turns, un_transitions, un_validation, un_start_speaker],
+        inputs=[update_node_dd, un_name, un_type, un_prompt, un_static, un_variables, un_tools, un_global, un_max_turns, un_transitions, un_validation],
         outputs=[update_node_save_status],
-    )
-
-    # Tab 3 — Delete node from agent
-    del_node_btn.click(
-        fn=delete_node_from_agent,
-        inputs=[update_agent_dd, update_node_dd, del_node_also_delete],
-        outputs=[del_node_status, update_node_dd, update_nodes_summary],
     )
 
     # Tab 4 — Knowledge Base
@@ -2168,4 +1657,4 @@ if __name__ == "__main__":
     print("  Backend:  python main.py  (port 8101)")
     print("  Frontend: python gradio_app.py")
     print("=" * 55 + "\n")
-    app.launch(server_port= 1333, share=True)
+    app.launch(server_name="192.168.0.155", server_port=1330, share=True)

@@ -16,7 +16,7 @@ _loguru_logger.add(
 )
 # File Sink (Logs to logs/app.log, rotates at 10MB, keeps last 30 days)
 _loguru_logger.add(
-    "logs/app.log",
+    "logs/app_log.log",
     level=cfg.LOG_LEVEL,
     format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name} | {message}",
     rotation="10 MB",

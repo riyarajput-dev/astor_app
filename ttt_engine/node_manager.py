@@ -27,7 +27,7 @@ class NodeStore:
     """PostgreSQL-backed node store."""
 
     def create(self, **kwargs) -> Dict:
-        node_id = kwargs.get("node_id") or f"node_{uuid.uuid4().hex[:8]}"
+        node_id = f"node_{uuid.uuid4().hex[:8]}"
         val_spec = kwargs.get("validation_spec") or {}
         if isinstance(val_spec, str):
             try:

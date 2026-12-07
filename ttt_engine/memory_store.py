@@ -1,5 +1,5 @@
 """
-memory_store.py — Session Memory & Message Storage (PostgreSQL)
+memory_store.py â€” Session Memory & Message Storage (PostgreSQL)
 ================================================================
 All sessions and messages persist to PostgreSQL.
   - sessions table: session state, variables, node tracking
@@ -26,7 +26,7 @@ from logger import get_logger
 logger = get_logger(__name__)
 
 
-# ── Session Model (in-memory during active call) ─────────────────────────────
+# â”€â”€ Session Model (in-memory during active call) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 @dataclass
 class Session:
@@ -47,34 +47,26 @@ class Session:
     # Key: node_id, Value: node dict (internal format).
     # Eliminates per-turn DB lookups for node data during the conversation.
     node_cache: Dict[str, Any] = field(default_factory=dict)
-    # Bound model configuration for the agent running this session
-    model_config: Dict[str, Any] = field(default_factory=dict)
-    # Wall-clock time of the last get_session() access — used by TTL eviction.
+    # Wall-clock time of the last get_session() access â€” used by TTL eviction.
     last_accessed: float = field(default_factory=lambda: __import__("time").time())
 
 
     def set_variable(self, key: str, value: Any):
         self.variables[key] = value
-        try:
-            execute_write(
-                "UPDATE sessions SET variables=%s WHERE session_id=%s",
-                (json.dumps(self.variables), self.session_id),
-            )
-        except Exception:
-            pass
+        execute_write(
+            "UPDATE sessions SET variables=%s WHERE session_id=%s",
+            (json.dumps(self.variables), self.session_id),
+        )
 
     def get_variable(self, key: str, default: Any = None) -> Any:
         return self.variables.get(key, default)
 
     def set_variables(self, new_vars: Dict[str, Any]):
         self.variables.update(new_vars)
-        try:
-            execute_write(
-                "UPDATE sessions SET variables=%s WHERE session_id=%s",
-                (json.dumps(self.variables), self.session_id),
-            )
-        except Exception:
-            pass
+        execute_write(
+            "UPDATE sessions SET variables=%s WHERE session_id=%s",
+            (json.dumps(self.variables), self.session_id),
+        )
 
     def move_to_node(self, node_id: str):
         self.previous_node = self.current_node
@@ -86,7 +78,7 @@ class Session:
             "UPDATE sessions SET current_node=%s, previous_node=%s, node_turns=0, node_tools_executed=FALSE WHERE session_id=%s",
             (node_id, self.previous_node, self.session_id),
         )
-        logger.info(f"[Session:{self.session_id}] Moved: {self.previous_node} → {node_id}")
+        logger.info(f"[Session:{self.session_id}] Moved: {self.previous_node} â†’ {node_id}")
 
     def increment_turns(self):
         self.node_turns += 1
@@ -95,18 +87,24 @@ class Session:
             (self.node_turns, self.session_id),
         )
 
-    def add_message(self, role: str, content: str):
-        """Add message to history + save to DB."""
+    def add_message(self, role: str, content: str, base64_image: str = None):
+        """Add message to history + save to DB.
+
+        base64_image: raw base64 string to persist in the messages.base64_image
+        column for audit / replay. Never stored in self.history so it never
+        leaks into LLM prompts or session context dumps.
+        """
         self.history.append({
             "role": role,
             "content": content,
             "node": self.current_node,
             "timestamp": datetime.now().isoformat(),
         })
-        # Save to messages table
+        # Save to messages table — base64_image goes into its own column,
+        # not into 'content', so it is never read back into the LLM history.
         execute_write(
-            "INSERT INTO messages (session_id, role, content, node) VALUES (%s, %s, %s, %s)",
-            (self.session_id, role, content, self.current_node),
+            "INSERT INTO messages (session_id, role, content, node, base64_image) VALUES (%s, %s, %s, %s, %s)",
+            (self.session_id, role, content, self.current_node, base64_image),
         )
 
     def get_clean_history(self) -> List[Dict[str, str]]:
@@ -129,7 +127,7 @@ class Session:
         )
 
     def end(self):
-        """End session — update DB + write call_log."""
+        """End session â€” update DB + write call_log."""
         self.status = "completed"
         self.ended_at = datetime.now().isoformat()
         execute_write(
@@ -227,7 +225,6 @@ class Session:
         return "\n".join(lines)
 
 
-# ── Memory Store (PostgreSQL-backed) ─────────────────────────────────────────
 
 class MemoryStore:
     """PostgreSQL-backed session store with in-memory cache for active sessions."""
@@ -235,11 +232,9 @@ class MemoryStore:
     def __init__(self):
         self._cache: Dict[str, Session] = {}
 
-    def create_session(self, agent_id: str, start_node: str = "start", session_id: Optional[str] = None) -> Session:
-        """Create a new session — saved to DB immediately."""
-        if not start_node:
-            start_node = "start"
-        session_id = session_id or f"sess_{uuid.uuid4().hex[:8]}"
+    def create_session(self, agent_id: str, start_node: str) -> Session:
+        """Create a new session â€” saved to DB immediately."""
+        session_id = f"sess_{uuid.uuid4().hex[:8]}"
         now = datetime.now().isoformat()
 
         # Insert into DB
@@ -262,7 +257,7 @@ class MemoryStore:
         return session
 
     def get_session(self, session_id: str) -> Optional[Session]:
-        """Get session — from cache or reload from DB. Refreshes last_accessed."""
+        """Get session â€” from cache or reload from DB. Refreshes last_accessed."""
         # Check cache first
         if session_id in self._cache:
             self._cache[session_id].last_accessed = time.time()
@@ -290,7 +285,7 @@ class MemoryStore:
 
         # Reload messages from DB
         messages = execute_query(
-            "SELECT role, content, node, created_at FROM messages WHERE session_id = %s ORDER BY created_at ASC, message_id ASC",
+            "SELECT role, content, node, created_at FROM messages WHERE session_id = %s ORDER BY id",
             (session_id,),
         )
         session.history = [
@@ -343,7 +338,7 @@ class MemoryStore:
             (new_agent_id, session_id),
         )
 
-        logger.info(f"[MemoryStore] Agent swap: {old_agent} → {new_agent_id}")
+        logger.info(f"[MemoryStore] Agent swap: {old_agent} â†’ {new_agent_id}")
         return session
 
     def evict_stale(self, max_idle_sec: Optional[int] = None) -> int:
@@ -352,7 +347,7 @@ class MemoryStore:
 
         Only cache entries whose `last_accessed` is older than `max_idle_sec`
         AND whose status is not 'active' are evicted. Active sessions (mid-
-        conversation) are never evicted regardless of age — their data is
+        conversation) are never evicted regardless of age â€” their data is
         always needed instantly without a DB round-trip.
 
         Sessions remain fully persisted in PostgreSQL; only the cache entry
@@ -396,6 +391,6 @@ class MemoryStore:
         }
 
 
-# ── Singleton ────────────────────────────────────────────────────────────────
+# â”€â”€ Singleton â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 memory_store = MemoryStore()
